@@ -4,7 +4,7 @@
 #
 # Copyright © 2023, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-version='get-k8s-info v1.7.02'
+version='get-k8s-info v1.7.03'
 
 # SAS INSTITUTE INC. IS PROVIDING YOU WITH THE COMPUTER SOFTWARE CODE INCLUDED WITH THIS AGREEMENT ("CODE") 
 # ON AN "AS IS" BASIS, AND AUTHORIZES YOU TO USE THE CODE SUBJECT TO THE TERMS HEREOF. BY USING THE CODE, YOU 
@@ -597,14 +597,16 @@ jsonSensitiveSed=(
     -e 's/("[^"\\]*(secret|password|passwd|pwd|token|credentials?)(key|value)?"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)+"/\1{{ sensitive data removed }}"/gI'
     -e 's/(\\"[^"\\]*(secret|password|passwd|pwd|token|credentials?)(key|value)?\\"[[:space:]]*:[[:space:]]*\\")([^"\\]|\\[^"])+\\"/\1{{ sensitive data removed }}\\"/gI'
 )
-# Redact credentials embedded in values, such as connection strings (password=..., pwd=...) and URLs (://user:password@host)
+# Redact credentials embedded in values, such as connection strings (password=..., pwd=...), URLs (://user:password@host)
+# and Oracle JDBC URLs (jdbc:oracle:thin:user/password@host)
 embeddedCredSed=(
     -e "s/(^|[^[:alnum:]_])(password|passwd|pwd|pw)([[:space:]]*=[[:space:]]*)(\"[^\"]*\"|'[^']*'|[^&;[:space:]\"']+)/\\1\\2\\3{{ sensitive data removed }}/gI"
     -e 's#(://[^/@[:space:]:]+:)[^/@[:space:]]+@#\1{{ sensitive data removed }}@#g'
+    -e 's#(jdbc:oracle:[[:alnum:]]+:[^/@:[:space:]"]+/)[^@[:space:]"]+@#\1{{ sensitive data removed }}@#gI'
 )
 function redactEmbeddedCredentials {
     local lowerLine="${1,,}"
-    if [[ "${lowerLine}" =~ (password|passwd|pwd|pw)[[:space:]]*= || "${1}" =~ ://[^/@[:space:]:]+:[^/@[:space:]]+@ ]]; then
+    if [[ "${lowerLine}" =~ (password|passwd|pwd|pw)[[:space:]]*= || "${1}" =~ ://[^/@[:space:]:]+:[^/@[:space:]]+@ || "${lowerLine}" == *jdbc:oracle:* ]]; then
         sed -E "${embeddedCredSed[@]}" <<< "${1}"
     else
         printf '%s\n' "${1}"
@@ -2950,7 +2952,7 @@ if [ "$DEPLOYPATH" != 'unavailable' ]; then
     find . \( -path "./.get-k8s-info.tmp.*" -o -path "*sas-bases*" \) -prune -false -o \( -name "*.yaml" \
         -o \( -path "*sas-risk*" -type f -name "*.env" \) \
         -o \( -path "*sas-aml-provisioning-job*" -type f -name "config.properties" \) \
-        -o \( -path "*sas-watch-config*" -type f \( -name "configuration.properties" -o -name "settings.properties" -o -name "sas-watchlist-datastore-connection*.json" \) \) \
+        -o \( -path "*sas-watch-config*" -type f \( -name "*.properties" -o -name "sas-watchlist-datastore-connection*.json" \) \) \
         -o \( -path "*sas-detection*" -type f -name "configuration.env" \) \
         -o \( -path "*sas-rfc-solution-config*" -type f -name "settings.properties" \) \
         -o \( -path "*sas-rfc-solution-workloads*" -type f -name "settings.properties" \) \
