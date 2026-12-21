@@ -1,10 +1,10 @@
 #!/bin/bash
 # This script captures information from Kubernetes cluster with a Viya 4 deployment.
-# Date: 04MAY2023
+# Date: 16DEC2026
 #
 # Copyright © 2023, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-version='get-k8s-info v1.7.03'
+version='get-k8s-info v1.8.00'
 
 # SAS INSTITUTE INC. IS PROVIDING YOU WITH THE COMPUTER SOFTWARE CODE INCLUDED WITH THIS AGREEMENT ("CODE") 
 # ON AN "AS IS" BASIS, AND AUTHORIZES YOU TO USE THE CODE SUBJECT TO THE TERMS HEREOF. BY USING THE CODE, YOU 
@@ -25,18 +25,18 @@ version='get-k8s-info v1.7.03'
 # Except as otherwise provided above, the Code is governed by the same agreement that governs the Software. 
 # If you do not have an existing agreement with SAS governing the Software, you may not use the Code.
 
-# Initialize log file
-touch $(pwd)/get-k8s-info.log > /dev/null 2>&1
-if [[ $? -ne 0 ]]; then
-    touch /tmp/get-k8s-info.log > /dev/null 2>&1
-    if [[ $? -ne 0 ]]; then
-        echo "ERROR: Unable to create log file in '$(pwd)' or '/tmp'."
-        cleanUp 0
-    else
-        logfile=/tmp/get-k8s-info.log
-    fi
-else
-    logfile="$(pwd)/get-k8s-info.log"
+# Initialize log file: a name of its own, so runs started at the same time don't share it, readable only by its owner.
+# It starts in the temporary directory (else the home directory) and is moved next to the output file once its path is known.
+# From a gki-container.sh, it is created in the working directory, the output directory mounted from the host.
+logName="get-k8s-info_$(date +%Y%m%d_%H%M%S)_$$.log"
+if [[ "${GKI_CONTAINER}" == 1 ]]; then logDirs=("$(pwd)"); else logDirs=("${TMPDIR:-/tmp}" "$HOME"); fi
+logfile=''
+for logDir in "${logDirs[@]}"; do
+    if [[ -n "$logDir" ]] && (umask 077; touch "${logDir%/}/$logName") > /dev/null 2>&1; then logfile="${logDir%/}/$logName"; break; fi
+done
+if [[ -z "$logfile" ]]; then
+    if [[ ${#logDirs[@]} -gt 1 ]]; then echo "ERROR: Unable to create log file in '${logDirs[0]}' or '${logDirs[1]}'."; else echo "ERROR: Unable to create log file in '${logDirs[0]}'."; fi
+    exit 1
 fi
 echo -e "$version\n$(date)\n$(bash --version | head -1)\n$(uname -a)\nCommand: ${0} ${@}\n" > $logfile
 
@@ -62,7 +62,7 @@ function usage {
     echo "  -p|--deploypath  (Optional) Path of the viya \$deploy directory"
     echo "  -i|--tfvars      (Optional) Path of the terraform.tfvars file"
     echo "  -a|--ansiblevars (Optional) Path of the ansible-vars.yaml file"
-    echo "  -o|--out         (Optional) Path where the .tgz file will be created"
+    echo "  -o|--out         (Optional) Path where the .tgz file will be created. It can't be inside the \$deploy directory"
     echo "  -d|--disabletags (Optional) Disable specific debug tags. By default, all tags are enabled."
     echo "                              Available values are: 'backups', 'config', 'opensearch', 'performance, 'postgres' and 'rabbitmq'"
     echo "  -s|--sastsdrive  (Optional) Send the .tgz file to SASTSDrive through sftp."
@@ -79,7 +79,7 @@ function usage {
     echo "You can also specify options in the command line"
     echo "  $ $script --case CS0001234 --namespace viya-prod --deploypath /home/user/viyadeployment --out /tmp"
     echo;
-    echo "                                 By: Alexandre Gomes - Jun 10, 2024"
+    echo "                                 By: Alexandre Gomes - Dec 16, 2026"
     echo "https://gitlab.sas.com/sbralg/tools-and-scripts/-/blob/main/get-k8s-info"
 }
 function version {
@@ -126,7 +126,7 @@ function cleanUp() {
             if [[ $isGkiContainer == 'false' ]]; then
                 echo -e "\nScript log saved at: $logfile"
             else
-                echo -e "\nScript log saved at: ${GKI_OUT_HOST_PATH}/get-k8s-info.log"
+                echo -e "\nScript log saved at: ${GKI_OUT_HOST_PATH}/${logfile##*/}"
             fi
         else rm -f $logfile; fi
     fi
@@ -145,6 +145,14 @@ function cleanUp() {
         if [[ -f $TEMPDIR/.get-k8s-info/taskmanager/pid ]]; then
             taskManagerPid=$(cat $TEMPDIR/.get-k8s-info/taskmanager/pid)
             kill $taskManagerPid > /dev/null 2>&1
+        fi
+        # Kill the deployment assets job
+        if [[ -f $TEMPDIR/.get-k8s-info/assets.pid ]]; then
+            assetsPid=$(cat $TEMPDIR/.get-k8s-info/assets.pid)
+            jobs=$(ps -o pid= --ppid $assetsPid 2> /dev/null)
+            kill $assetsPid > /dev/null 2>&1
+            kill $jobs > /dev/null 2>&1
+            wait $assetsPid 2> /dev/null
         fi
     fi
     rm -rf ${TEMPDIR:+"$TEMPDIR"} ${updatedScript:+"$updatedScript"} ${k8sApiResources:+"$k8sApiResources"}
@@ -352,6 +360,14 @@ if ! grep -E '^CS[0-9]{7}$' > /dev/null 2>> $logfile <<< $CASENUMBER; then
     echo "ERROR: Invalid case number. Expected format: CS1234567" | tee -a $logfile
     cleanUp 1
 fi
+
+# True if the path (resolved) is the $deploy directory or inside it
+function isInsideDeployPath {
+    if [[ "$DEPLOYPATH" == 'unavailable' || -z "$DEPLOYPATH" || -z "$1" ]]; then return 1; fi
+    local path
+    path=$(realpath "$1" 2> /dev/null) || path="$1"
+    [[ "${path%/}/" == "${DEPLOYPATH%/}/"* ]]
+}
 
 # Check DEPLOYPATH
 if [ -z $DEPLOYPATH ]; then 
@@ -570,14 +586,32 @@ if [[ "${gkiContainerMissingIaC}" == 'true' || "${gkiContainerMissingDaC}" == 't
     fi
 fi
 
+# Returns 0 if the provided path is the $deploy directory or one of its subdirectories
 # Check OUTPATH
-if [ -z $OUTPATH ]; then 
-    read -p " -> Specify the path where the script output file will be saved ($(pwd)): " OUTPATH
-    OUTPATH="${OUTPATH/#\~/$HOME}"
-    if [ -z $OUTPATH ]; then OUTPATH=$(pwd); fi
-fi
-OUTPATH=$(realpath $OUTPATH 2> /dev/null)
-displayOutPath="${GKI_OUT_HOST_PATH:-$OUTPATH}"
+defaultOutPath=$(pwd)
+if isInsideDeployPath "$defaultOutPath"; then defaultOutPath=$HOME; fi
+outPathPrompted='false'
+while true; do
+    if [ -z $OUTPATH ]; then
+        outPathPrompted='true'
+        read -p " -> Specify the path where the script output file will be saved ($defaultOutPath): " OUTPATH
+        OUTPATH="${OUTPATH/#\~/$HOME}"
+        if [ -z $OUTPATH ]; then OUTPATH=$defaultOutPath; fi
+    fi
+    OUTPATH=$(realpath $OUTPATH 2> /dev/null)
+    displayOutPath="${GKI_OUT_HOST_PATH:-$OUTPATH}"
+    # The output path can't be inside the $deploy directory
+    if isInsideDeployPath "$OUTPATH" || [[ $isGkiContainer == 'true' && -n "$GKI_OUT_HOST_PATH" && -n "$GKI_DEPLOY_HOST_PATH" && "${GKI_OUT_HOST_PATH%/}/" == "${GKI_DEPLOY_HOST_PATH%/}/"* ]]; then
+        echo "ERROR: The output path '$displayOutPath' can't be inside the \$deploy directory '$displayDeployPath'." | tee -a $logfile
+        if [[ $outPathPrompted == 'true' ]]; then
+            OUTPATH=''
+            continue
+        fi
+        echo "Run the script again specifying a different path with the '--out' option." | tee -a $logfile
+        cleanUp 1
+    fi
+    break
+done
 echo OUTPATH: "$displayOutPath" >> $logfile
 if [ ! -d $OUTPATH ]; then 
     echo "ERROR: Output path '$displayOutPath' doesn't exist" | tee -a $logfile
@@ -589,6 +623,12 @@ else
     if [ $? -ne 0 ]; then
         echo "ERROR: Unable to write output file '$displayOutPath/$outputFileName'." | tee -a $logfile
         cleanUp 1
+    fi
+    # Move the log file next to the output file
+    if [[ $isGkiContainer == 'false' && "${logfile%/*}" != "$OUTPATH" ]]; then
+        if mv -f "$logfile" "$OUTPATH/$logName" 2> /dev/null; then
+            logfile="$OUTPATH/$logName"
+        fi
     fi
 fi
 # Redact non-empty string values of JSON keys whose name ends with a sensitive word, keeping the rest of the line.
@@ -636,7 +676,7 @@ function redactPropertiesLine {
         elif [[ $propFileIsSecret == 'true' || "${value}" == *'-----BEGIN'* ]]; then
             redact='true'
         # Keys that hold the name of a Kubernetes Secret or a setting, not a secret
-        elif [[ "${upperKey}" =~ (TLS_SECRET|PULL_SECRET|LICENSE_SECRET|SECRET_NAME|CREDENTIALS_SOURCE|CLEANUP_SECRETS)$ ]]; then
+        elif [[ "${upperKey}" =~ (${rsdNameKeys})$ ]]; then
             redact='false'
         elif [[ "${upperKey}" =~ PASS|PWD|SECRET|TOKEN|CREDENTIAL|USER_INFO ]]; then
             redact='true'
@@ -645,7 +685,7 @@ function redactPropertiesLine {
             redact='true'
         fi
         if [[ $redact == 'true' ]]; then
-            printf '%s%s%s%s\n' "${prefix}" "${key}" "${sep}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+            printf '%s%s%s%s\n' "${prefix}" "${key}" "${sep}" '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
             if [[ "${value}" == *'-----BEGIN'* && "${value}" != *'-----END'* ]]; then
                 propSkip='certificate'
             elif [[ "${value}" == *'\' ]]; then
@@ -654,187 +694,2305 @@ function redactPropertiesLine {
             return
         fi
     fi
-    redactEmbeddedCredentials "${p}" >> $file.parsed 2>> $logfile
+    redactEmbeddedCredentials "${p}" >> "$rsdOut" 2>> $logfile
 }
+# Redact the values of 'literals' items inside the 'secretGenerator' section of a kustomization file,
+# including commented-out lines, keeping the key names. 'envs' and 'files' items are kept.
+function redactSecretGeneratorLiterals {
+    local line inGen='false' inLit='false'
+    while IFS="" read -r line || [ -n "$line" ]; do
+        # Top-level key (or a commented-out top-level kustomization field)
+        if [[ "${line}" =~ ^[A-Za-z][A-Za-z0-9_]*: || "${line}" =~ ^#[[:space:]]*(resources|components|patches|patchesStrategicMerge|patchesJson6902|transformers|generators|configMapGenerator|secretGenerator|generatorOptions|namespace|namePrefix|nameSuffix|commonLabels|labels|commonAnnotations|images|replacements|vars|crds|configurations|openapi|buildMetadata|replicas|sortOptions|validators|helmCharts|helmGlobals|apiVersion|kind): ]]; then
+            inLit='false'
+            if [[ "${line}" =~ ^#?[[:space:]]*secretGenerator: ]]; then inGen='true'; else inGen='false'; fi
+        elif [[ $inGen == 'true' ]]; then
+            if [[ "${line}" =~ ^[[:space:]#]*(-[[:space:]]+)?(name|behavior|envs|env|files|literals|options|type|namespace|immutable|labels|annotations|disableNameSuffixHash|kvSources): ]]; then
+                # Key of a generator
+                if [[ "${BASH_REMATCH[2]}" == 'literals' ]]; then inLit='true'; else inLit='false'; fi
+            elif [[ $inLit == 'true' && "${line}" =~ ^([[:space:]#]*-[[:space:]]*)([\"\']?)([^=]+=) ]]; then
+                printf '%s%s%s%s%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" '{{ sensitive data removed }}' "${BASH_REMATCH[2]}"
+                continue
+            fi
+        fi
+        printf '%s\n' "${line}"
+    done < $file > $file.parsed 2>> $logfile
+    mv -f $file.parsed $file 2>> $logfile
+}
+# Print a YAML 'key: value' line with its value replaced by a quoted placeholder, keeping the file valid YAML,
+# and set yamlSkip to the column of the key, so yamlSkipValueLine removes the rest of a multi-line value
+function yamlRedactValue {
+    local p="$1" prefix key
+    [[ "${p}" =~ ^([[:space:]#]*(-[[:space:]]+)*) ]]; prefix="${BASH_REMATCH[1]}"
+    key="${p:${#prefix}}"
+    if [[ "${key}" =~ ^(\"([^\"\\]|\\.)*\"|\'([^\']|\'\')*\')[[:space:]]*: ]]; then
+        key="${BASH_REMATCH[1]}"
+    else
+        key="${key%%:*}"
+    fi
+    # Same line ending as the line (CRLF files stay CRLF)
+    printf "%s%s: '%s'%s\n" "${prefix}" "${key}" '{{ sensitive data removed }}' "$( [[ "${p}" == *$'\r' ]] && printf '\r')" >> "$rsdOut" 2>> $logfile
+    yamlSkip=${#prefix}
+}
+# Returns 0 (skip) for the remaining lines of a YAML value removed by yamlRedactValue: blank lines and lines
+# indented deeper than its key
+function yamlSkipValueLine {
+    local p="$1" indent
+    if [[ $yamlSkip -lt 0 ]]; then return 1; fi
+    indent="${p%%[! ]*}"
+    if [[ -z "${p//[[:space:]]/}" || ${#indent} -gt $yamlSkip ]]; then return 0; fi
+    yamlSkip=-1
+    return 1
+}
+# --- SASDeployment userContent ---------------------------------------------------------------------------------------
+# spec.userContent.files of a SASDeployment holds a copy of the files from the $deploy directory. Instead of redacting
+# that text where it is, each file is extracted by kubectl (no YAML parsing of our own), checked (YAML syntax and
+# duplicate keys), redacted by the same rules as the deployment assets and written back as a new userContent block.
+# Files that aren't collected as deployment assets (certificates, keys, sssd.conf, README...) only keep their names.
+# Working directory: $TEMPDIR/.get-k8s-info/usercontent (unredacted data, removed before the output file is created)
+#   <set>/source               namespace or asset file the set comes from
+#   <set>/objects              names of the SASDeployment objects found
+#   <set>/error                kubectl errors
+#   <set>/crfindings           checks of the SASDeployment file itself (asset sets only)
+#   <set>/obj/<name>/keys      file names, as Go quoted strings (line <n> describes file <n>)
+#   <set>/obj/<name>/key/<n>   file name
+#   <set>/obj/<name>/raw/<n>   original content
+#   <set>/obj/<name>/warn/<n>  findings of the YAML checks
+#   <set>/obj/<name>/collected list of <n> collected as deployment assets
+#   <set>/obj/<name>/assets/<file name>  copy redacted by removeSensitiveData
+#   <set>/obj/<name>/block.yaml|block.json|block.describe  new userContent blocks
+# Sets: cluster/<namespace> (kubectl get sasdeployments) and asset/<id> (SASDeployment files from the assets)
+ucTemplate='{{define "f"}}{{if eq .kind "SASDeployment"}}{{.metadata.name}}{{"\t#\n"}}{{$n := .metadata.name}}{{if .spec}}{{if .spec.userContent}}{{range $k, $v := .spec.userContent.files}}{{$n}}{{"\t"}}{{printf "%q" $k}}{{"\t"}}{{printf "%q" (printf "%v" $v)}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}{{end}}{{if .items}}{{range .items}}{{template "f" .}}{{end}}{{else}}{{template "f" .}}{{end}}'
+# Cache keys (cksum) of the files checked by ucYamlCheck
+declare -gA ucSumOf
+function ucInit {
+    ucRoot="$TEMPDIR/.get-k8s-info/usercontent"
+    if [[ -n "$ucParser" && -d "$ucRoot" ]]; then return; fi
+    ucSumOf=()
+    mkdir -p "$ucRoot/checks" "$ucRoot/kcache" 2>> $logfile
+    # kubeconfig pointing to an unreachable server, used to run kubectl only as a YAML parser
+    printf '%s\n' 'apiVersion: v1' 'kind: Config' 'clusters: [{name: none, cluster: {server: "http://127.0.0.1:1"}}]' \
+        'users: [{name: none, user: {}}]' 'contexts: [{name: none, context: {cluster: none, user: none}}]' 'current-context: none' > "$ucRoot/kubeconfig.$BASHPID"
+    mv -f "$ucRoot/kubeconfig.$BASHPID" "$ucRoot/kubeconfig" 2>> $logfile
+    ucParser="$($KUBECTLCMD version --client -o yaml 2> /dev/null | awk '/gitVersion:/ {print $2; exit}')"
+    ucParser="$KUBECTLCMD ${ucParser:-(unknown version)}"
+}
+# Decode a Go quoted string (printf "%q")
+function ucDecode {
+    local s="${1:1:${#1}-2}"
+    s="${s//\\\"/\"}"
+    LC_ALL=C.UTF-8 printf '%b' "$s" 2> /dev/null
+}
+function ucSetId {
+    printf '%s' "$1" | cksum | cut -d ' ' -f1
+}
+# Deployment assets collected (and redacted) by get-k8s-info
+# $1: path starting with ./  $2: type as printed by find -printf %y (f: file, l: link, d: directory), default: f
+function isCollectedAssetPath {
+    local p="$1" t="${2:-f}" n="${1##*/}"
+    if [[ "$p" == */.get-k8s-info.tmp.* || "$p" == *sas-bases* || $t == 'd' ]]; then return 1; fi
+    if [[ "$n" == *.yaml || "$n" == *.yml ]]; then return 0; fi
+    if [[ $t != 'f' ]]; then return 1; fi
+    if [[ ( "$p" == *sas-risk* && "$n" == *.env ) ||
+          ( "$p" == *sas-aml-provisioning-job* && "$n" == config.properties ) ||
+          ( "$p" == *sas-watch-config* && ( "$n" == *.properties || "$n" == sas-watchlist-datastore-connection*.json ) ) ||
+          ( "$p" == *sas-detection* && "$n" == configuration.env ) ||
+          ( "$p" == *sas-rfc-solution-config* && "$n" == settings.properties ) ||
+          ( "$p" == *sas-rfc-solution-workloads* && "$n" == *.properties ) ||
+          ( "$p" == *sas-model-publish* && "$n" == *.env ) ]]; then
+        return 0
+    fi
+    return 1
+}
+# Duplicate keys in block style YAML (flow style, e.g. {a: 1, a: 2}, isn't checked). Prints one finding per line.
+# -i: several files, each finding starts with the position of its file in the arguments and a tab.
+function ucDuplicateKeys {
+    local idx=0
+    if [[ "$1" == '-i' ]]; then idx=1; shift; fi
+    LC_ALL=C awk -v idx=$idx '
+    function push(col, item,   base) {
+        base = (d > 0 ? (path[d] == "" ? "" : path[d] ".") last[d] : "")
+        if (item && base != "") base = base "[]"
+        d++; ind[d] = col; path[d] = base; last[d] = ""; sid[d] = ++scopes
+    }
+    function opens(v,   o, c) { o = gsub(/[\[{]/, "&", v); c = gsub(/[\]}]/, "&", v); return o > c }
+    BEGIN { skip = -1 }
+    FNR == 1 { d = 0; skip = -1; pre = ""; if (idx) for (a = 1; a < ARGC; a++) if (ARGV[a] == FILENAME) { pre = a "\t"; break } }
+    /^---([ \t].*)?$/ || /^\.\.\.[ \t]*$/ { d = 0; skip = -1; next }
+    {
+        line = $0; sub(/\r$/, "", line)
+        match(line, /^ */); n = RLENGTH; rest = substr(line, n + 1)
+        if (skip >= 0) { if (rest == "" || n > skip) next; skip = -1 }
+        if (rest == "" || rest ~ /^#/) next
+        col = n; item = 0
+        while (rest ~ /^-( |$)/) { item = 1; match(rest, /^- */); col += RLENGTH; rest = substr(rest, RLENGTH + 1) }
+        if (rest == "") next
+        q = substr(rest, 1, 1); key = ""; value = ""
+        if (q == "\"" || q == "\047") {
+            if (q == "\"") ok = match(rest, /^"([^"\\]|\\.)*"/); else ok = match(rest, /^\047([^\047]|\047\047)*\047/)
+            if (!ok) { if (item) skip = col - 2; next }
+            key = substr(rest, 2, RLENGTH - 2); after = substr(rest, RLENGTH + 1)
+            if (!match(after, /^[ \t]*:([ \t]|$)/)) next
+            value = substr(after, RLENGTH + 1)
+        } else {
+            if (q ~ /[|>]/) { if (item) skip = col - 2; next }
+            if (q ~ /[\[{]/) { if (item && opens(rest)) skip = col - 2; next }
+            if (q ~ /[]}#&*!%@`,?:]/) next
+            p = index(rest, ": "); t = index(rest, ":\t")
+            if (t > 0 && (p == 0 || t < p)) p = t
+            if (p == 0 && rest ~ /:$/) p = length(rest)
+            if (p == 0) next
+            key = substr(rest, 1, p - 1)
+            if (key ~ /[ \t]#/) next
+            value = substr(rest, p + 2)
+        }
+        sub(/[ \t]+$/, "", key)
+        if (key == "<<") next
+        if (item) { while (d > 0 && ind[d] >= col) d--; push(col, 1) }
+        else { while (d > 0 && ind[d] > col) d--; if (d == 0 || ind[d] < col) push(col, 0) }
+        if ((sid[d], key) in seen)
+            printf "%sDUPLICATE KEY: \"%s\" at line %d (already defined at line %d%s)\n", pre, key, FNR, seen[sid[d], key], (path[d] == "" ? "" : ", under " path[d])
+        else seen[sid[d], key] = FNR
+        last[d] = key
+        # Values spanning several lines
+        v = value; sub(/^[ \t]+/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/^[&!][^ \t]*[ \t]*/, "", v)
+        if (v ~ /^[|>]/) skip = col
+        else if (v ~ /^"/ && !match(v, /^"([^"\\]|\\.)*"/)) skip = col
+        else if (v ~ /^\047/ && !match(v, /^\047([^\047]|\047\047)*\047/)) skip = col
+        else if (v ~ /^[\[{]/ && opens(v)) skip = col
+    }' "$@"
+}
+# Run kubectl only as a parser: 'label --local' reads the objects of a file without contacting the cluster (the
+# label is never applied) and prints them with a go-template. $1: file, $2: go-template
+function ucKubectlParse {
+    env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+        $KUBECTLCMD --kubeconfig="$ucRoot/kubeconfig" --cache-dir="$ucRoot/kcache" --request-timeout=2s \
+        label --local -f "$1" get-k8s-info=parsed -o go-template="$2"
+}
+# Wrap a YAML document ($2) in an object named $1 that kubectl can read. Indenting a document doesn't change its meaning.
+# The wrapper adds 5 lines before the document.
+function ucWrap {
+    printf 'apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: %s\ndoc:\n' "$1"
+    LC_ALL=C awk '{ print "  " $0 }' "$2"
+}
+# Patches of a document: "<name> <kind> <index> <patch>", kind being 'self' (the document is a list, e.g. a patch file),
+# 'patch' (PatchTransformer), 'patches' or 'patchesJson6902' (kustomization). The patch is a Go quoted string.
+ucPatchListTemplate='{{if $d.F}}{{if eq (printf "%T" $d.F) "[]interface {}"}}{{range $i, $p := $d.F}}{{if eq (printf "%T" $p) "map[string]interface {}"}}{{if $p.patch}}{{if eq (printf "%T" $p.patch) "string"}}{{$n}}{{"\tF\t"}}{{$i}}{{"\t"}}{{printf "%q" $p.patch}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}{{end}}{{end}}'
+ucPatchTemplate='{{$n := .metadata.name}}{{$d := .doc}}{{$t := printf "%T" $d}}{{if eq $t "[]interface {}"}}{{$n}}{{"\tself\t0\t\"\"\n"}}{{else if eq $t "map[string]interface {}"}}{{if $d.patch}}{{if eq (printf "%T" $d.patch) "string"}}{{$n}}{{"\tpatch\t0\t"}}{{printf "%q" $d.patch}}{{"\n"}}{{end}}{{end}}'"${ucPatchListTemplate//F/patches}${ucPatchListTemplate//F/patchesJson6902}"'{{end}}'
+# Items of a patch: "<name> <index> <type> "key"=<type>[=<value of op and path>]..." (one line per item)
+ucPatchOpsTemplate='{{$n := .metadata.name}}{{$d := .doc}}{{$t := printf "%T" $d}}{{if eq $t "[]interface {}"}}{{range $i, $op := $d}}{{$n}}{{"\t"}}{{$i}}{{"\t"}}{{printf "%T" $op}}{{if eq (printf "%T" $op) "map[string]interface {}"}}{{range $k, $v := $op}}{{"\t"}}{{printf "%q" $k}}={{printf "%T" $v}}{{if eq $k "op" "path"}}={{printf "%q" (printf "%v" $v)}}{{end}}{{end}}{{end}}{{"\n"}}{{end}}{{end}}'
+# Parse wrapped documents ($1/<id>.w) with a go-template ($2), appending the output to $3. All documents are parsed at
+# once; when the YAML of one of them is invalid, the list is split in halves until the invalid documents are found
+# and their errors are added to $4 ("<id><TAB><kubectl error>"). $5...: ids
+function ucParseBatch {
+    local dir="$1" tpl="$2" outFile="$3" errFile="$4" id half files=() err
+    shift 4
+    [[ $# -gt 0 ]] || return 0
+    for id in "$@"; do files+=("$dir/$id.w"); done
+    cat "${files[@]}" > "$dir/batch.yaml"
+    if ucKubectlParse "$dir/batch.yaml" "$tpl" > "$dir/batch.out" 2> "$dir/batch.err"; then
+        cat "$dir/batch.out" >> "$outFile"
+        return 0
+    fi
+    err=$(grep -m1 -o 'error converting YAML to JSON: .*' "$dir/batch.err")
+    # Not a YAML error (e.g. kubectl failed): nothing to look for
+    if [[ -z "$err" ]]; then cat "$dir/batch.err" >> $logfile; return 0; fi
+    if [[ $# -eq 1 ]]; then printf '%s\t%s\n' "$1" "$err" >> "$errFile"; return 0; fi
+    half=$(( $# / 2 ))
+    ucParseBatch "$dir" "$tpl" "$outFile" "$errFile" "${@:1:half}"
+    ucParseBatch "$dir" "$tpl" "$outFile" "$errFile" "${@:half+1}"
+}
+# Placeholders like {{ STORAGE-CLASS }} that weren't replaced, outside comments. $1: file, $2: line reported by the parser
+# (0: unknown). Prints "<line reported, at most the last line><TAB><line of the placeholder><TAB><placeholder>": the
+# placeholder found on the reported line or up to 2 lines before it (the parser often reports the line after the
+# problem, even past the end), or the first one of the file when the line is unknown.
+function ucPlaceholder {
+    LC_ALL=C awk -v L="$2" '
+        { l = $0; sub(/\r$/, "", l); sub(/^[ \t]*#.*$/, "", l); sub(/[ \t]#.*$/, "", l) }
+        match(l, /\{\{ *[A-Za-z0-9_.-]+ *\}\}/) {
+            if (L > 0) found[NR] = substr(l, RSTART, RLENGTH)
+            else if (pl == "") { pl = NR; ph = substr(l, RSTART, RLENGTH) }
+        }
+        END {
+            c = (L > NR ? NR : L); if (c < 1) c = 1
+            if (L > 0) for (i = c; i >= c - 2 && i >= 1; i--) if (i in found) { pl = i; ph = found[i]; break }
+            print c "\t" pl "\t" ph
+        }' "$1"
+}
+# Message of a YAML syntax error. $1: kubectl error, $2: text parsed, $3: lines added before the text (wrapper),
+# $4: line number of the file for the line 0 of the text (empty: line numbers can't be shown), $5: e.g. ' in a patch'
+function ucSyntaxMessage {
+    local err="$1" text="$2" skip="$3" base="$4" where="$5" L=0 msg c pl ph at=''
+    err="${err#error converting YAML to JSON: }"; err="${err#yaml: }"
+    if [[ "$err" =~ ^line\ ([0-9]+):\ (.*)$ ]]; then
+        L=$(( BASH_REMATCH[1] - skip )); msg="${BASH_REMATCH[2]}"
+        if [[ $L -lt 1 ]]; then L=1; fi
+    elif [[ "$err" == 'invalid map key: map['* ]]; then
+        # e.g. 'key: {{ VARIABLE }}': YAML reads the placeholder as a map used as a key
+        msg='invalid map key'
+    else
+        printf 'INVALID YAML SYNTAX (%s parser)%s: %s\n' "$ucParser" "$where" "$err"
+        return
+    fi
+    IFS=$'\t' read -r c pl ph <<< "$(ucPlaceholder "$text" $L)"
+    if [[ -n "$ph" ]]; then
+        if [[ -n "$base" ]]; then at="line $(( pl + base )): "; fi
+        if [[ $L -gt 0 && -n "$base" ]]; then msg="line $(( L + base )): $msg"; fi
+        printf 'INVALID YAML SYNTAX (%s parser)%s: %sthe placeholder %s was not replaced (parser message: %s)\n' "$ucParser" "$where" "$at" "$ph" "$msg"
+    elif [[ $L -eq 0 ]]; then
+        printf 'INVALID YAML SYNTAX (%s parser)%s: invalid map key, probably a placeholder like {{ VARIABLE }} that was not replaced\n' "$ucParser" "$where"
+    else
+        if [[ -n "$base" ]]; then at="line $(( c + base )): "; fi
+        printf 'INVALID YAML SYNTAX (%s parser)%s: %s%s\n' "$ucParser" "$where" "$at" "$msg"
+    fi
+}
+# Checks of the patches of the documents parsed by ucYamlCheck ($1: its directory): JSON 6902 operations, YAML syntax
+# and duplicate keys of embedded patches. kubectl parses the patches; awk only finds their line numbers.
+# Adds "<file><TAB>2<TAB><patch><TAB><order><TAB><finding>" to $1/findings.
+function ucPatchFindings {
+    local dir="$1" name kind idx qpatch seq=0 id f c off v ln blk err msg kfiles=() pids=() lfiles=() lnames='' dfiles=() dnames=''
+    local -A docOffset needKeys keyLine pFid pFile pBase pBlock pWhere pError
+    while read -r f c off _; do docOffset[$f-$c]=$off; done < "$dir/chunks"
+    # Lines of the 'patch' keys: "<id> <kind> <index> <line> <1 if block scalar>"
+    while IFS=$'\t' read -r name kind idx qpatch; do
+        id="${name#c}"
+        if [[ "$kind" != 'self' && -n "${docOffset[$id]}" && -z "${needKeys[$id]}" ]]; then needKeys[$id]=1; kfiles+=("$dir/$id.yaml"); fi
+    done < "$dir/patches"
+    if [[ ${#kfiles[@]} -gt 0 ]]; then
+        LC_ALL=C awk '
+            function blk(s) { sub(/^[^:]*:[ \t]*/, "", s); return (s ~ /^[|>]/) ? 1 : 0 }
+            FNR == 1 { id = FILENAME; sub(/^.*\//, "", id); sub(/\.yaml$/, "", id); top = ""; idx = -1; iind = -1 }
+            /^[ \t]*(#|$)/ { next }
+            /^[^ \t-]/ { top = $0; sub(/[ \t]*:.*$/, "", top); gsub(/["\047]/, "", top); idx = -1; iind = -1
+                if (top == "patch") print id "\tpatch\t0\t" FNR "\t" blk($0)
+                next }
+            top == "patches" || top == "patchesJson6902" {
+                match($0, /^ */); n = RLENGTH; rest = substr($0, n + 1)
+                if (rest ~ /^-( |$)/ && (iind < 0 || n == iind)) {
+                    if (iind < 0) iind = n
+                    idx++; rest = substr(rest, 2); sub(/^ +/, "", rest)
+                    if (rest ~ /^patch[ \t]*:/) print id "\t" top "\t" idx "\t" FNR "\t" blk(rest)
+                } else if (iind >= 0 && n == iind + 2 && rest ~ /^patch[ \t]*:/) print id "\t" top "\t" idx "\t" FNR "\t" blk(rest)
+            }' "${kfiles[@]}" > "$dir/keys"
+        while IFS=$'\t' read -r id kind idx ln blk; do
+            [[ -z "${keyLine[$id|$kind|$idx]}" ]] && keyLine[$id|$kind|$idx]="$ln $blk"
+        done < "$dir/keys"
+    fi
+    : > "$dir/plist"
+    while IFS=$'\t' read -r name kind idx qpatch; do
+        id="${name#c}"; [[ -n "${docOffset[$id]}" ]] || continue
+        seq=$((seq + 1)); pFid[$seq]="${id%-*}"; pids+=("p$seq")
+        if [[ "$kind" == 'self' ]]; then
+            pFile[$seq]="$dir/$id.yaml"; pBase[$seq]="${docOffset[$id]}"; pBlock[$seq]=1; pWhere[$seq]=''
+        else
+            pFile[$seq]="$dir/p$seq.txt"; ucDecode "$qpatch" > "${pFile[$seq]}"
+            v="${keyLine[$id|$kind|$idx]}"
+            if [[ -n "$v" ]]; then
+                ln="${v% *}"; pBase[$seq]=$(( docOffset[$id] + ln )); pBlock[$seq]="${v#* }"; pWhere[$seq]="the patch at line $(( docOffset[$id] + ln ))"
+            else
+                pBase[$seq]=0; pBlock[$seq]=0; pWhere[$seq]="a patch"
+            fi
+        fi
+        printf 'p%s\t%s\n' "$seq" "${pFile[$seq]}" >> "$dir/plist"
+    done < "$dir/patches"
+    [[ $seq -gt 0 ]] || return 0
+    LC_ALL=C awk -F '\t' -v dir="$dir" '{
+        out = dir "/" $1 ".w"
+        printf "apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: %s\ndoc:\n", $1 > out
+        while ((getline line < $2) > 0) print "  " line > out
+        close($2); print "---" > out; close(out) }' "$dir/plist"
+    : > "$dir/ops"; : > "$dir/errors2"
+    ucParseBatch "$dir" "$ucPatchOpsTemplate" "$dir/ops" "$dir/errors2" "${pids[@]}"
+    while IFS=$'\t' read -r id err; do
+        idx="${id#p}"; pError[$idx]=1
+        if [[ ${pBlock[$idx]} -eq 1 ]]; then
+            msg=$(ucSyntaxMessage "$err" "${pFile[$idx]}" 5 "${pBase[$idx]}" ' in a patch')
+        else
+            msg=$(ucSyntaxMessage "$err" "${pFile[$idx]}" 5 '' " in ${pWhere[$idx]}")
+        fi
+        printf '%s\t2\t%s\t0\t%s\n' "${pFid[$idx]}" "$idx" "$msg" >> "$dir/findings"
+    done < "$dir/errors2"
+    # Meta data of the patches, line numbers of the items and their keys (block style patches only), duplicate keys
+    # of embedded patches (patch files are checked as any other file)
+    : > "$dir/pmeta"
+    for (( idx = 1; idx <= seq; idx++ )); do
+        [[ -n "${pError[$idx]}" ]] && continue
+        printf '%s\t%s\t%s\t%s\t%s\n' "$idx" "${pFid[$idx]}" "${pBase[$idx]}" "${pBlock[$idx]}" "${pWhere[$idx]}" >> "$dir/pmeta"
+        if [[ ${pBlock[$idx]} -eq 1 ]]; then lfiles+=("${pFile[$idx]}"); lnames="$lnames $idx"; fi
+        if [[ "${pFile[$idx]}" == */p$idx.txt ]]; then dfiles+=("${pFile[$idx]}"); dnames="$dnames $idx"; fi
+    done
+    : > "$dir/lines"; : > "$dir/dups"
+    if [[ ${#lfiles[@]} -gt 0 ]]; then
+        LC_ALL=C awk -v names="$lnames" '
+            function key(r,   k) {
+                if (match(r, /^"[^"]*"[ \t]*:/)) { k = substr(r, 2); sub(/"[ \t]*:.*$/, "", k) }
+                else if (match(r, /^[^ \t:#"\047][^:#]*:([ \t]|$)/)) { k = substr(r, 1, RLENGTH); sub(/[ \t]*:.*$/, "", k) }
+                else return
+                print s "\t" idx "\t" k "\t" FNR
+            }
+            BEGIN { split(names, nm, " ") }
+            FNR == 1 { for (a = 1; a < ARGC; a++) if (ARGV[a] == FILENAME) { s = nm[a]; break }; iind = -1; idx = -1 }
+            { line = $0; sub(/\r$/, "", line); match(line, /^ */); n = RLENGTH; rest = substr(line, n + 1) }
+            rest == "" || rest ~ /^#/ { next }
+            rest ~ /^-( |$)/ && (iind < 0 || n == iind) {
+                if (iind < 0) iind = n
+                idx++; print s "\t" idx "\t#\t" FNR
+                rest = substr(rest, 2); sub(/^ +/, "", rest); if (rest != "") key(rest)
+                next
+            }
+            iind >= 0 && n == iind + 2 { key(rest) }' "${lfiles[@]}" > "$dir/lines"
+    fi
+    if [[ ${#dfiles[@]} -gt 0 ]]; then
+        ucDuplicateKeys -i "${dfiles[@]}" | LC_ALL=C awk -F '\t' -v names="$dnames" 'BEGIN { split(names, nm, " ") } { print nm[$1] "\t" substr($0, length($1) + 2) }' > "$dir/dups"
+    fi
+    LC_ALL=C awk -F '\t' '
+        FILENAME == ARGV[1] { fid[$1] = $2; base[$1] = $3; block[$1] = $4; where[$1] = $5; next }
+        FILENAME == ARGV[2] { if ($3 == "#") itemLine[$1, $2] = $4; else if (!(($1, $2, $3) in keyLine)) keyLine[$1, $2, $3] = $4; next }
+        FILENAME == ARGV[3] {
+            s = $1; m = substr($0, length($1) + 2)
+            if (block[s] == 1 && match(m, /at line [0-9]+ \(already defined at line [0-9]+/)) {
+                t = substr(m, RSTART, RLENGTH); split(t, w, /[^0-9]+/)
+                m = substr(m, 1, RSTART - 1) "at line " (w[2] + base[s]) " (already defined at line " (w[3] + base[s]) substr(m, RSTART + RLENGTH)
+                sub(/^DUPLICATE KEY: /, "DUPLICATE KEY in a patch: ", m)
+            } else sub(/^DUPLICATE KEY: /, "DUPLICATE KEY in " where[s] ": ", m)
+            print fid[s] "\t2\t" s "\t0\t" m
+            next
+        }
+        {
+            s = substr($1, 2); if (!(s in fid)) next
+            i = $2; if (i + 1 > items[s]) items[s] = i + 1; type[s, i] = $3
+            for (f = 4; f <= NF; f++) {
+                if (!match($f, /^"([^"\\]|\\.)*"=/)) continue
+                k = substr($f, 2, RLENGTH - 3); rem = substr($f, RLENGTH + 1)
+                e = index(rem, "="); t = (e ? substr(rem, 1, e - 1) : rem); v = (e ? substr(rem, e + 1) : "")
+                has[s, i, k] = 1; ktype[s, i, k] = t; kval[s, i, k] = v; keys[s, i] = keys[s, i] SUBSEP k
+                if (k == "op") isPatch[s] = 1
+            }
+        }
+        function at(s, i, k) { return ((s, i, k) in keyLine) ? " (line " (keyLine[s, i, k] + base[s]) ")" : "" }
+        function out(s, m) { print fid[s] "\t2\t" s "\t1\t" m }
+        END {
+            for (s in isPatch) for (i = 0; i < items[s]; i++) {
+                pre = "PATCH OPERATION #" (i + 1) (((s, i) in itemLine) ? " (line " (itemLine[s, i] + base[s]) ")" : (where[s] != "" ? " in " where[s] : "")) ": "
+                if (type[s, i] != "map[string]interface {}") { out(s, pre "not a list of keys (op, path, value)"); continue }
+                op = kval[s, i, "op"]; gsub(/"/, "", op)
+                extra = ""; ne = 0
+                n = split(keys[s, i], ks, SUBSEP)
+                for (j = 2; j <= n; j++) if (ks[j] !~ /^(op|path|value|from)$/) { extra = extra (ne++ ? ", " : "") "\"" ks[j] "\"" at(s, i, ks[j]) }
+                noValue = (op ~ /^(add|replace|test)$/ && (!((s, i, "value") in has) || ktype[s, i, "value"] == "<nil>"))
+                if (!((s, i, "op") in has)) out(s, pre "\"op\" is missing")
+                else if (op !~ /^(add|remove|replace|move|copy|test)$/) out(s, pre "unknown op \"" op "\"")
+                if (!((s, i, "path") in has)) out(s, pre "\"path\" is missing")
+                else if (kval[s, i, "path"] != "\"\"" && kval[s, i, "path"] !~ /^"\//) out(s, pre "\"path\" must start with /")
+                if (op ~ /^(move|copy)$/ && !((s, i, "from") in has)) out(s, pre "\"from\" is missing for \"" op "\"")
+                if (noValue && ne > 0)
+                    out(s, pre "\"" op "\" with an empty value, and " extra (ne > 1 ? " are" : " is") " at the same level as \"value\": kustomize ignores " (ne > 1 ? "them" : "it") " and the patch sets a null value, which can make kubectl apply fail during updates. Indent " (ne > 1 ? "them" : "it") " under \"value\".")
+                else {
+                    if (noValue) out(s, pre "\"" op "\" " (((s, i, "value") in has) ? "with an empty (null) value" : "without \"value\""))
+                    if (ne > 0) out(s, pre "unexpected key" (ne > 1 ? "s " : " ") extra ", ignored by kustomize. Check the indentation and the spelling.")
+                }
+            }
+        }' "$dir/pmeta" "$dir/lines" "$dir/dups" "$dir/ops" >> "$dir/findings"
+}
+# YAML checks of files: syntax (kubectl parser), duplicate keys and patches. Results are cached by content
+# ($ucRoot/checks/<cksum>). All the documents of all the files are parsed by a few kubectl calls.
+function ucYamlCheck {
+    local dir file i n=0 crc size rest f c off id err files=() sums=() newFiles=() ids=()
+    local -A seen fSum chOff
+    ucInit
+    for file in "$@"; do [[ -f "$file" && -r "$file" ]] && files+=("$file"); done
+    [[ ${#files[@]} -gt 0 ]] || return 0
+    while read -r crc size rest; do sums+=("${crc}_${size}"); done < <(cksum "${files[@]}" 2>> $logfile)
+    [[ ${#sums[@]} -eq ${#files[@]} ]] || return 0
+    for (( i = 0; i < ${#files[@]}; i++ )); do
+        ucSumOf[${files[i]}]="${sums[i]}"
+        [[ -f "$ucRoot/checks/${sums[i]}" || -n "${seen[${sums[i]}]}" ]] && continue
+        seen[${sums[i]}]=1; n=$((n + 1)); newFiles+=("${files[i]}"); fSum[$n]="${sums[i]}"
+    done
+    [[ $n -gt 0 ]] || return 0
+    dir=$(mktemp -d "$ucRoot/run.XXXXXXXXXX" 2>> $logfile) || return 0
+    {
+        # Documents of each file: <file>-<document>.yaml, wrapped in an object that kubectl can read (.w, the wrapper
+        # adds 5 lines before the document, indenting doesn't change its meaning), and "<file> <document> <offset> <lines>"
+        LC_ALL=C awk -v dir="$dir" '
+            function open(i, c) {
+                f = dir "/" i "-" c ".yaml"; w = dir "/" i "-" c ".w"; printf "" > f
+                printf "apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: c%s-%s\ndoc:\n", i, c > w
+            }
+            function done(i, c, start, nr) { close(f); print "---" > w; close(w); print i, c, start, nr - start > (dir "/chunks") }
+            BEGIN {
+                for (i = 1; i < ARGC; i++) {
+                    c = 1; start = 0; nr = 0; open(i, c)
+                    while ((getline line < ARGV[i]) > 0) {
+                        nr++
+                        if (line ~ /^---([ \t].*)?$/) { done(i, c, start, nr - 1); c++; start = nr; open(i, c); continue }
+                        print line > f; print "  " line > w
+                    }
+                    close(ARGV[i]); done(i, c, start, nr)
+                }
+                exit
+            }' "${newFiles[@]}"
+        while read -r f c off _; do ids+=("$f-$c"); chOff[$f-$c]=$off; done < "$dir/chunks"
+        : > "$dir/findings"; : > "$dir/patches"; : > "$dir/errors"
+        ucParseBatch "$dir" "$ucPatchTemplate" "$dir/patches" "$dir/errors" "${ids[@]}"
+        while IFS=$'\t' read -r id err; do
+            printf '%s\t1\t%s\t0\t%s\n' "${id%-*}" "${id#*-}" "$(ucSyntaxMessage "$err" "$dir/$id.yaml" 5 "${chOff[$id]}" '')" >> "$dir/findings"
+        done < "$dir/errors"
+        ucPatchFindings "$dir"
+        ucDuplicateKeys -i "${newFiles[@]}" | LC_ALL=C awk -F '\t' '{ print $1 "\t3\t0\t0\t" substr($0, length($1) + 2) }' >> "$dir/findings"
+        # One result file per file, then moved to the cache (other processes never read a partial result)
+        LC_ALL=C sort -t "$(printf '\t')" -s -k1,1n -k2,2n -k3,3n -k4,4n "$dir/findings" | LC_ALL=C awk -v dir="$dir" -v n=$n '
+            BEGIN { for (i = 1; i <= n; i++) { printf "" > (dir "/r" i); close(dir "/r" i) } }
+            {
+                if ($1 != prev) { if (prev != "") close(out); prev = $1; out = dir "/r" $1 }
+                m = $0; for (k = 1; k <= 4; k++) sub(/^[^\t]*\t/, "", m)
+                print m >> out
+            }'
+        for (( i = 1; i <= n; i++ )); do mv -f "$dir/r$i" "$ucRoot/checks/${fSum[$i]}"; done
+    } 2>> $logfile
+    rm -rf "$dir"
+}
+# Findings of a file (see ucYamlCheck)
+function ucYamlFindings {
+    local sum="${ucSumOf[$1]}" line
+    if [[ -z "$sum" || ! -f "$ucRoot/checks/$sum" ]]; then ucYamlCheck "$1"; sum="${ucSumOf[$1]}"; fi
+    [[ -n "$sum" && -f "$ucRoot/checks/$sum" ]] || return 0
+    while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done < "$ucRoot/checks/$sum"
+}
+# Extract the files from the userContent of the SASDeployment objects returned by kubectl
+# $1: set directory, $2...: kubectl arguments
+function ucExtract {
+    local setDir="$1" obj qkey qval n; shift
+    declare -A ucCount
+    mkdir -p "$setDir/obj"
+    : > "$setDir/objects"
+    $KUBECTLCMD "$@" -o go-template="$ucTemplate" > "$setDir/raw" 2> "$setDir/error"
+    while IFS=$'\t' read -r obj qkey qval; do
+        if [[ -z "$obj" || "$obj" == */* || "$obj" == .* ]]; then continue; fi
+        if [[ "$qkey" == '#' ]]; then
+            mkdir -p "$setDir/obj/$obj/raw" "$setDir/obj/$obj/key" "$setDir/obj/$obj/warn" "$setDir/obj/$obj/assets"
+            : > "$setDir/obj/$obj/keys"; : > "$setDir/obj/$obj/collected"
+            printf '%s\n' "$obj" >> "$setDir/objects"
+            ucCount[$obj]=0
+            continue
+        fi
+        n=$(( ${ucCount[$obj]:-0} + 1 )); ucCount[$obj]=$n
+        printf '%s\n' "$qkey" >> "$setDir/obj/$obj/keys"
+        ucDecode "$qkey" > "$setDir/obj/$obj/key/$n"
+        ucDecode "$qval" > "$setDir/obj/$obj/raw/$n"
+    done < "$setDir/raw"
+    rm -f "$setDir/raw"
+    cat "$setDir/error" >> $logfile
+}
+# Check and redact the extracted files, then build the userContent blocks
+function ucPrepare {
+    local setDir="$1" obj objDir n i key keyCount endsNL hasWarn assetFiles=() yamlFiles=() f nonEmpty=() lastBytes=()
+    local -A isCollected
+    for obj in $(cat "$setDir/objects" 2> /dev/null); do
+        objDir="$setDir/obj/$obj"
+        keyCount=$(wc -l < "$objDir/keys")
+        for (( n = 1; n <= keyCount; n++ )); do
+            key=$(cat "$objDir/key/$n")
+            # Only names that are safe to use as a path (relative, no '..', no spaces or control characters)
+            if [[ -n "$key" && "$key" != /* && "/$key/" != */../* && ! "$key" =~ [^A-Za-z0-9._/@+=,%~:-] ]] && \
+               isCollectedAssetPath "./$key" && mkdir -p "$objDir/assets/$(dirname "$key")" 2> /dev/null && \
+               cp "$objDir/raw/$n" "$objDir/assets/$key" 2> /dev/null; then
+                printf '%s\n' "$n" >> "$objDir/collected"
+                assetFiles+=("$objDir/assets/$key")
+                if [[ "$key" == *.yaml || "$key" == *.yml ]]; then yamlFiles+=("$objDir/raw/$n"); fi
+            fi
+        done
+    done
+    if [[ ${#yamlFiles[@]} -gt 0 ]]; then
+        ucYamlCheck "${yamlFiles[@]}"
+        for f in "${yamlFiles[@]}"; do ucYamlFindings "$f" > "${f%/raw/*}/warn/${f##*/}"; done
+    fi
+    # Same rules as the deployment assets
+    if [[ ${#assetFiles[@]} -gt 0 ]]; then removeSensitiveData "${assetFiles[@]}" > /dev/null; fi
+    for obj in $(cat "$setDir/objects" 2> /dev/null); do
+        objDir="$setDir/obj/$obj"
+        keyCount=$(wc -l < "$objDir/keys")
+        rm -f "$objDir/yaml.entries" "$objDir/json.entries" "$objDir/describe.entries"
+        # "<n> <collected> <ends with a new line> <has warnings> <redacted copy>" for each file, then one awk for all
+        isCollected=(); nonEmpty=(); lastBytes=()
+        while read -r n; do [[ -n "$n" ]] && isCollected[$n]=1; done < "$objDir/collected"
+        for (( n = 1; n <= keyCount; n++ )); do
+            [[ -n "${isCollected[$n]}" ]] || continue
+            key=''; IFS= read -r key < "$objDir/key/$n"
+            if [[ -s "$objDir/assets/$key" ]]; then nonEmpty+=("$objDir/assets/$key"); fi
+        done
+        if [[ ${#nonEmpty[@]} -gt 0 ]]; then read -r -d '' -a lastBytes < <(tail -qc1 "${nonEmpty[@]}" 2>> $logfile | od -An -tx1 -v); fi
+        i=0
+        for (( n = 1; n <= keyCount; n++ )); do
+            if [[ -z "${isCollected[$n]}" ]]; then printf '%s\t0\t0\t0\t\n' "$n"; continue; fi
+            key=''; IFS= read -r key < "$objDir/key/$n"
+            hasWarn=0; [[ -s "$objDir/warn/$n" ]] && hasWarn=1
+            if [[ -s "$objDir/assets/$key" ]]; then
+                endsNL=0; [[ "${lastBytes[i]}" == '0a' ]] && endsNL=1; i=$((i + 1))
+            else
+                endsNL=$hasWarn
+            fi
+            printf '%s\t1\t%s\t%s\t%s\n' "$n" "$endsNL" "$hasWarn" "$objDir/assets/$key"
+        done > "$objDir/manifest"
+        LC_ALL=C awk -F '\t' -v dir="$objDir" -v yamlOut="$objDir/yaml.entries" -v jsonOut="$objDir/json.entries" \
+            -v descOut="$objDir/describe.entries" '
+            function repl(s, from, to,   out, p) { out = ""; while ((p = index(s, from)) > 0) { out = out substr(s, 1, p - 1) to; s = substr(s, p + length(from)) } return out s }
+            # Escape a string for JSON, also valid as a YAML double-quoted string
+            function jesc(s,   i) {
+                if (index(s, "\\")) s = repl(s, "\\", "\\\\")
+                if (index(s, "\"")) s = repl(s, "\"", "\\\"")
+                if (index(s, "\t")) s = repl(s, "\t", "\\t")
+                if (s ~ ctl) for (i = 1; i < 128; i++) if ((i < 32 && i != 9) || i == 127) if (index(s, sprintf("%c", i))) s = repl(s, sprintf("%c", i), sprintf("\\u%04x", i))
+                if (index(s, "\342\200\250")) s = repl(s, "\342\200\250", "\\u2028")
+                if (index(s, "\342\200\251")) s = repl(s, "\342\200\251", "\\u2029")
+                if (index(s, "\302\205")) s = repl(s, "\302\205", "\\u0085")
+                return s
+            }
+            function yamlKey(k) {
+                if (k ~ /^[A-Za-z_.\/][A-Za-z0-9_.\/-]*$/ && tolower(k) !~ /^(y|yes|n|no|true|false|on|off|null)$/) return k
+                return "\"" jesc(k) "\""
+            }
+            BEGIN {
+                R = "{{ sensitive data removed }}"
+                ctl = "["; for (i = 1; i < 32; i++) if (i != 9 && i != 10) ctl = ctl sprintf("%c", i); ctl = ctl sprintf("%c", 127) "]"
+            }
+            function slurp(f, pre,   l) { while ((getline l < f) > 0) line[++n] = pre l; close(f) }
+            {
+                collected = $2; endsNL = $3
+                key = ""; kf = dir "/key/" $1; first = 1
+                while ((getline l < kf) > 0) { key = (first ? l : key "\n" l); first = 0 }
+                close(kf); sub(/\n+$/, "", key)
+                n = 0; split("", line)
+                if (collected) {
+                    if ($4 == 1) {
+                        slurp(dir "/warn/" $1, "# GET-K8S-INFO WARNING! ")
+                        line[++n] = "# GET-K8S-INFO WARNING! Line numbers refer to the original file, without these warning lines."
+                    }
+                    slurp($5, "")
+                }
+                if (!collected) {
+                    print "  " yamlKey(key) ": \047" R "\047" >> yamlOut
+                    print "\"" jesc(key) "\": \"" R "\"" >> jsonOut
+                    print "      " key ":  " R >> descOut
+                } else {
+                    # JSON string
+                    js = ""; for (i = 1; i <= n; i++) js = js (i > 1 ? "\\n" : "") jesc(line[i])
+                    if (endsNL) js = js "\\n"
+                    print "\"" jesc(key) "\": \"" js "\"" >> jsonOut
+                    # YAML: literal block style when it represents the content exactly, double-quoted string otherwise
+                    safe = 0
+                    for (i = 1; i <= n; i++) if (line[i] != "") { safe = (line[i] !~ /^[ \t]/); break }
+                    for (i = 1; i <= n && safe; i++)
+                        if (line[i] ~ ctl || line[i] ~ /^[ \t]+$/ || index(line[i], "\342\200\250") || index(line[i], "\342\200\251") || index(line[i], "\302\205")) safe = 0
+                    if (safe) {
+                        t = 0; for (i = n; i > 0 && line[i] == ""; i--) t++
+                        nl = t + endsNL
+                        print "  " yamlKey(key) ": " (nl == 0 ? "|-" : (nl == 1 ? "|" : "|+")) >> yamlOut
+                        for (i = 1; i <= n; i++) print (line[i] == "" ? "" : "    " line[i]) >> yamlOut
+                    } else print "  " yamlKey(key) ": \"" js "\"" >> yamlOut
+                    # describe prints the content as is
+                    print "      " key ":  " (n > 0 ? line[1] : "") >> descOut
+                    for (i = 2; i <= n; i++) print line[i] >> descOut
+                }
+            }' "$objDir/manifest" 2>> $logfile
+        rm -f "$objDir/manifest"
+        if [[ -s "$objDir/yaml.entries" ]]; then
+            { echo 'files:'; cat "$objDir/yaml.entries"; } > "$objDir/block.yaml"
+            { echo '"files": {'; sed -e '$!s/$/,/' -e 's/^/    /' "$objDir/json.entries"; echo '}'; } > "$objDir/block.json"
+            { echo '    Files:'; cat "$objDir/describe.entries"; } > "$objDir/block.describe"
+        else
+            echo 'files: {}' > "$objDir/block.yaml"
+            echo '"files": {}' > "$objDir/block.json"
+            echo '    Files:' > "$objDir/block.describe"
+        fi
+        rm -f "$objDir/yaml.entries" "$objDir/json.entries" "$objDir/describe.entries"
+    done
+}
+# userContent of the SASDeployment objects of a namespace (used by the describe, yaml and json outputs)
+function ucPrepareCluster {
+    ucInit
+    local setDir="$ucRoot/cluster/$1"
+    if [[ -d "$setDir" ]]; then return; fi
+    mkdir -p "$setDir"; printf '%s\n' "$1" > "$setDir/source"
+    ucExtract "$setDir" -n "$1" get sasdeployments
+    ucPrepare "$setDir"
+}
+# userContent of the SASDeployment files from the deployment assets (before they are redacted)
+function ucPrepareAssets {
+    local crFile rel setDir
+    ucInit
+    while IFS= read -r -d '' crFile; do
+        rel="${crFile#$TEMPDIR/assets/}"
+        echo "    - Expanding the userContent of ${rel}" | tee -a $logfile
+        setDir="$ucRoot/asset/$(ucSetId "$rel")"
+        mkdir -p "$setDir"; printf '%s\n' "$rel" > "$setDir/source"
+        ucYamlFindings "$crFile" > "$setDir/crfindings"
+        # 'label --local' parses the file without contacting the cluster (the CRD isn't needed); the label is never applied
+        ucExtract "$setDir" --kubeconfig="$ucRoot/kubeconfig" --cache-dir="$ucRoot/kcache" --request-timeout=2s \
+            label --local -f "$crFile" get-k8s-info=parsed
+        ucPrepare "$setDir"
+    done < <(grep -rlZE --include='*.yaml' --include='*.yml' '^[[:space:]-]*kind:[[:space:]]*SASDeployment[[:space:]]*$' "$TEMPDIR/assets" 2>> $logfile)
+}
+# Reason shown when the userContent of an object can't be rebuilt
+function ucReason {
+    local setDir="$1" err
+    if [[ -z "$setDir" ]]; then
+        echo 'The userContent of a SASDeployment inside the userContent of another SASDeployment is not expanded.'
+    elif [[ ! -d "$setDir" ]]; then
+        echo 'The files of userContent were not read.'
+    else
+        # Last message from kubectl, without the klog prefix (e.g. 'E1214 22:12:19.361168 9927 memcache.go:381] ')
+        err=$(grep -v '^[[:space:]]*$' "$setDir/error" 2> /dev/null | tail -1 | \
+            sed -E 's/^[EWIF][0-9]{4} [0-9:.]+ +[0-9]+ [^]]*\] //; s/^error: //; s/[^[:print:]]//g; s/["\\]//g' | cut -c1-300)
+        echo "The files of userContent could not be read by kubectl${err:+: $err}"
+    fi
+}
+# Redact the output of 'kubectl get sasdeployments -o yaml|json', 'kubectl describe sasdeployments' and the
+# SASDeployment files from the deployment assets ('asset' as second argument):
+# - spec.userContent: replaced by the block built by ucPrepare (names kept, contents checked and redacted)
+# - kubectl.kubernetes.io/last-applied-configuration annotation: value removed (it repeats the whole CR)
+# - Other lines containing certificates or passwords: value removed (for assets, left to removeSensitiveData)
+# YAML and JSON outputs remain valid, so they can still be parsed (e.g. by kviya).
+function redactSasDeployment {
+    local file=$1 assetMode=0 format setDir='' ns
+    if [[ "$2" == 'asset' ]]; then assetMode=1; fi
+    case "${file##*.}" in
+        yaml|yml) format='yaml';;
+        json) format='json';;
+        *) format='describe';;
+    esac
+    ucInit
+    if [[ $assetMode -eq 1 ]]; then
+        if [[ "$file" == "$TEMPDIR/assets/"* ]]; then setDir="$ucRoot/asset/$(ucSetId "${file#$TEMPDIR/assets/}")"; fi
+    else
+        ns="${file#$TEMPDIR/kubernetes/}"; ns="${ns%%/*}"
+        setDir="$ucRoot/cluster/$ns"
+    fi
+    UCREASON="$(ucReason "$setDir")" awk -v format="$format" -v assetMode=$assetMode -v blockDir="${setDir:-/nonexistent}/obj" -v R='{{ sensitive data removed }}' '
+    function indentOf(s) { match(s, /^ */); return RLENGTH }
+    function spaces(n) { return sprintf("%" n "s", "") }
+    function isSensitiveLine(s) { return (s ~ /-----BEGIN / || s ~ /PASSWORD/ || s ~ /SECRET/ || s ~ /ssword: /) }
+    function hasBlock(name,   f, l, r) { if (name == "") return 0; f = blockDir "/" name "/block." format; r = ((getline l < f) > 0); close(f); return r }
+    function block(name, prefix,   f, l) {
+        f = blockDir "/" name "/block." format
+        while ((getline l < f) > 0) print (l == "" ? "" : prefix l)
+        close(f)
+    }
+    BEGIN { skipIndent = -1; skipCol = -1; reason = ENVIRON["UCREASON"] }
+
+    # describe: first pass finds where each User Content block ends (last Status: before the next block)
+    FNR == NR && format == "describe" {
+        if ($0 == "  User Content:") { blocks++; ucStart[blocks] = FNR }
+        else if (blocks > 0 && $0 ~ /^Status:/) ucStatus[blocks] = FNR
+        else if (blocks > 0 && $0 ~ /^Events:/) ucEvents[blocks] = FNR
+        next
+    }
+    FNR == 1 && format == "describe" {
+        for (b = 1; b <= blocks; b++) {
+            if (ucStatus[b] > 0) ucEnd[ucStart[b]] = ucStatus[b]
+            else if (ucEvents[b] > 0) ucEnd[ucStart[b]] = ucEvents[b]
+            else if (b < blocks) ucEnd[ucStart[b]] = ucStart[b + 1]
+            else ucEnd[ucStart[b]] = 0
+        }
+    }
+
+    format == "yaml" {
+        n = indentOf($0)
+        # Skipping the remaining lines of a replaced value (deeper lines and blank lines)
+        if (skipIndent >= 0) {
+            if ($0 ~ /^[ \t]*$/ || n > skipIndent) next
+            skipIndent = -1
+        }
+        match($0, /^ *(- +)*/); pre = substr($0, 1, RLENGTH); rest = substr($0, RLENGTH + 1); col = length(pre)
+        # Object name (metadata.name)
+        if (inMeta && rest !~ /^(#.*)?$/ && col <= metaCol) inMeta = 0
+        if (rest ~ /^metadata:[ \t]*$/) { inMeta = 1; metaCol = col; curName = ""; print; next }
+        if (inMeta && col == metaCol + 2 && match(rest, /^name:[ \t]+/)) {
+            curName = substr(rest, RLENGTH + 1); sub(/[ \t]+#.*$/, "", curName); gsub(/^["\047]|["\047]$/, "", curName)
+            print; next
+        }
+        if (rest ~ /^userContent:([ \t].*)?$/) {
+            if (hasBlock(curName)) { print pre "userContent:"; block(curName, spaces(col + 2)) }
+            else { print spaces(col) "# GET-K8S-INFO WARNING! " reason; print pre "userContent: \047" R "\047" }
+            skipIndent = col; next
+        }
+        if (rest ~ /^kubectl\.kubernetes\.io\/last-applied-configuration:/) {
+            print pre "kubectl.kubernetes.io/last-applied-configuration: \047" R "\047"; skipIndent = col; next
+        }
+        if (!assetMode && isSensitiveLine($0)) {
+            if (match(rest, /^("[^"]*"|\047[^\047]*\047|[^ "\047#][^:]*):([ \t]|$)/)) {
+                k = substr(rest, 1, RLENGTH); sub(/[ \t]$/, "", k)
+                print pre k " \047" R "\047"; skipIndent = col; next
+            }
+            if (pre ~ /-/) print pre "\047" R "\047"
+            else print spaces(n) R
+            next
+        }
+        print; next
+    }
+
+    format == "json" {
+        if (inUC) {
+            if ($0 ~ ("^" ucPad "},?$")) {
+                inUC = 0
+                if (ucBuilt) print
+                else print ucPad "\"userContent\": \"" R " (GET-K8S-INFO WARNING! " reason ")\"" ($0 ~ /,$/ ? "," : "")
+            }
+            next
+        }
+        n = indentOf($0); pad = substr($0, 1, n)
+        if (inMeta && $0 ~ ("^" metaPad "},?$")) inMeta = 0
+        if ($0 ~ /^ *"metadata": \{$/) { inMeta = 1; metaPad = pad; curName = ""; print; next }
+        if (inMeta && n == length(metaPad) + 4 && match($0, /^ *"name": "/)) {
+            curName = substr($0, RLENGTH + 1); sub(/",?$/, "", curName); print; next
+        }
+        if ($0 ~ /^ *"userContent": \{$/) {
+            inUC = 1; ucPad = pad; ucBuilt = hasBlock(curName)
+            if (ucBuilt) { print; block(curName, pad "    ") }
+            next
+        }
+        if (match($0, /^ *"kubectl\.kubernetes\.io\/last-applied-configuration": /)) {
+            print substr($0, 1, RLENGTH) "\"" R "\"" ($0 ~ /,$/ ? "," : ""); next
+        }
+        if (isSensitiveLine($0) && $0 !~ /[\[{]$/ && $0 !~ /^ *[\]}],?$/) {
+            if (match($0, /^ *"([^"\\]|\\.)*": /)) print substr($0, 1, RLENGTH) "\"" R "\"" ($0 ~ /,$/ ? "," : "")
+            else print pad "\"" R "\"" ($0 ~ /,$/ ? "," : "")
+            next
+        }
+        print; next
+    }
+
+    format == "describe" {
+        n = indentOf($0)
+        # The raw content of userContent is never printed
+        if (inUC) {
+            if (FNR == ucEndLine) inUC = 0
+            else next
+        }
+        if (skipCol >= 0) {
+            if (n > skipCol && $0 !~ /^ *$/) next
+            skipCol = -1
+        }
+        if ($0 ~ /^Name:/) { curName = $0; sub(/^Name:[ \t]*/, "", curName); sub(/[ \t]+$/, "", curName) }
+        if ($0 == "  User Content:") {
+            print; inUC = 1; ucEndLine = ucEnd[FNR]
+            if (ucEndLine == 0) ucEndLine = -1
+            if (hasBlock(curName)) block(curName, "")
+            else { print "    Files:  " R; print "    GET-K8S-INFO WARNING! " reason }
+            next
+        }
+        if (idx = index($0, "kubectl.kubernetes.io/last-applied-configuration:")) {
+            rest = substr($0, idx + length("kubectl.kubernetes.io/last-applied-configuration:"))
+            if (rest ~ /^ *$/) {
+                print; skipCol = idx - 1
+                print spaces(idx + 1) R
+            } else print substr($0, 1, idx - 1) "kubectl.kubernetes.io/last-applied-configuration: " R
+            next
+        }
+        if (isSensitiveLine($0)) {
+            if (index($0, ":")) print substr($0, 1, index($0, ":") - 1) ": " R
+            else print substr($0, 1, n) R
+            next
+        }
+        print; next
+    }
+    ' $( [[ $format == 'describe' ]] && echo "$file" ) "$file" > "$file.parsed" 2>> $logfile
+    if [[ $? -eq 0 ]]; then
+        # Findings of the checks on the SASDeployment file itself
+        if [[ $assetMode -eq 1 && -s "$setDir/crfindings" ]]; then
+            { sed 's/^/# GET-K8S-INFO WARNING! /' "$setDir/crfindings"; cat "$file.parsed"; } > "$file" 2>> $logfile
+            rm -f "$file.parsed"
+        else
+            mv -f "$file.parsed" "$file" 2>> $logfile
+        fi
+    else
+        # Never keep the original content if redaction fails
+        echo "WARNING: Unable to redact $file. Its content was removed." | tee -a $logfile
+        rm -f "$file.parsed" 2>> $logfile
+        echo '{{ sensitive data removed }}' > "$file"
+    fi
+}
+# Paths referenced by a kustomization file (resources, components, transformers, generators, patches...), one per
+# line as "<field><TAB><path>". Remote references (URLs, git) and inline content are skipped.
+function kustomizationReferences {
+    LC_ALL=C awk '
+    function out(field, v) {
+        sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v); gsub(/^["\047]|["\047]$/, "", v)
+        if (v == "" || v ~ /:\/\// || v ~ /^(github\.com|gitlab\.com|bitbucket\.org)\// || v ~ /^git(@|::)/ || v ~ /\?ref=/ || v ~ /^[|>]/ || v ~ /\{\{/ || v ~ /^\$/) return
+        print field "\t" v
+    }
+    BEGIN { split("resources bases components transformers generators validators configurations crds patchesStrategicMerge", a, " "); for (i in a) listKey[a[i]] = 1 }
+    /^[ \t]*(#|$)/ { next }
+    /^---/ { top = ""; next }
+    match($0, /^[A-Za-z][A-Za-z0-9_]*:/) {
+        top = substr($0, 1, RLENGTH - 1); genKey = ""
+        rest = substr($0, RLENGTH + 1); sub(/^[ \t]+/, "", rest)
+        if ((top in listKey) && rest ~ /^\[/) {
+            s = rest; sub(/^\[/, "", s); sub(/\][ \t]*(#.*)?$/, "", s)
+            k = split(s, items, ","); for (i = 1; i <= k; i++) { v = items[i]; gsub(/^[ \t]+|[ \t]+$/, "", v); out(top, v) }
+        }
+        next
+    }
+    (top in listKey) && match($0, /^[ \t]*- +/) {
+        v = substr($0, RLENGTH + 1)
+        if (v !~ /^[^ \t]+[ \t]*:([ \t]|$)/) out(top, v)
+        next
+    }
+    (top == "patches" || top == "patchesJson6902" || top == "openapi" || top == "replacements") && match($0, /^[ \t]*(- +)?path:[ \t]*/) { out(top ".path", substr($0, RLENGTH + 1)); next }
+    top == "configMapGenerator" || top == "secretGenerator" {
+        if (match($0, /^[ \t]*(- +)?[A-Za-z]+:/)) {
+            genKey = substr($0, RSTART, RLENGTH); sub(/^[ \t]*(- +)?/, "", genKey); sub(/:$/, "", genKey)
+            r = substr($0, RSTART + RLENGTH); sub(/^[ \t]+/, "", r)
+            if (genKey == "env" && r != "") out(top ".env", r)
+            next
+        }
+        if ((genKey == "files" || genKey == "envs") && match($0, /^[ \t]*- +/)) {
+            v = substr($0, RLENGTH + 1); gsub(/^["\047]|["\047]$/, "", v)
+            if (genKey == "files" && index(v, "=")) v = substr(v, index(v, "=") + 1)
+            out(top "." genKey, v)
+        }
+    }' "$1"
+}
+# Normalize a relative path ('a/./b/../c' -> 'a/c'), without depending on the version of realpath
+function ucNormPath {
+    local part out=() parts r
+    IFS=/ read -ra parts <<< "$1"
+    for part in "${parts[@]}"; do
+        case "$part" in
+            ''|.) ;;
+            ..) if [[ ${#out[@]} -gt 0 && "${out[${#out[@]}-1]}" != '..' ]]; then unset "out[$(( ${#out[@]} - 1 ))]"; out=("${out[@]}"); else out+=('..'); fi ;;
+            *) out+=("$part") ;;
+        esac
+    done
+    r=$(IFS=/; echo "${out[*]}")
+    echo "${r:-.}"
+}
+# Files of $deploy used by the deployment: the kustomization file of $deploy and what it references, recursively
+# (directories through their own kustomization file). Writes $ucRoot/used-files.
+# $deploy/kustomization.yaml always exists: the script stops at the start when it's missing.
+function deploymentUsedFiles {
+    local queue=('kustomization.yaml') k kf dir field ref p
+    local -A seen used
+    while [[ ${#queue[@]} -gt 0 ]]; do
+        k="${queue[0]}"; queue=("${queue[@]:1}")
+        [[ -n "${seen[$k]}" ]] && continue
+        seen[$k]=1; used[$k]=1; dir=$(dirname "$k")
+        while IFS=$'\t' read -r field ref; do
+            [[ -z "$ref" ]] && continue
+            p=$(ucNormPath "$dir/$ref")
+            [[ "$p" == '..' || "$p" == ../* || "$p" == 'sas-bases' || "$p" == sas-bases/* ]] && continue
+            if [[ -d "$DEPLOYPATH/$p" ]]; then
+                for kf in kustomization.yaml kustomization.yml Kustomization; do
+                    if [[ -f "$DEPLOYPATH/$p/$kf" ]]; then queue+=("$(ucNormPath "$p/$kf")"); break; fi
+                done
+            elif [[ -f "$DEPLOYPATH/$p" ]]; then
+                used[$p]=1
+            fi
+        done < <(kustomizationReferences "$DEPLOYPATH/$k" 2>> $logfile)
+    done
+    # SASDeployment files are applied by the SAS Deployment Operator
+    for p in "$ucRoot"/asset/*/source; do [[ -f "$p" ]] && used[$(cat "$p")]=1; done
+    printf '%s\n' "${!used[@]}" | LC_ALL=C sort > "$ucRoot/used-files"
+}
+# Report entries of a section are collected, then printed by ucReportSection
+function ucReportEntry {
+    cat >> "$ucRoot/section-used"
+}
+# $1: message when nothing was found. Sets n to the number of entries
+function ucReportSection {
+    n=$(grep -c '^   [^ ]' "$ucRoot/section-used")
+    if [[ $n -eq 0 ]]; then echo "   $1"; else cat "$ucRoot/section-used"; fi
+    : > "$ucRoot/section-used"
+}
+# Report: checks of the deployment assets and of the SASDeployment custom resources
+function assetsValidationReport {
+    local report="$TEMPDIR/reports/assets-validation.txt" f n obj objDir setDir src name keyCount findings total=0 best bestN d h o
+    local deployFiles="" yamlFiles kustFiles field ref dir otherDir found unused collectedFiles=() checkFiles=() n7=0 n8=0
+    local -A usedFiles
+    ucInit
+    : > "$ucRoot/section-used"
+    echo "  - Generating the assets validation report" | tee -a $logfile
+    {
+        echo "get-k8s-info assets validation report"
+        echo "Generated by $version on $(date '+%Y-%m-%d %H:%M:%S %Z')"
+        echo "YAML parser: $ucParser"
+        echo
+        echo "These checks look for common problems in the files used to deploy SAS Viya and compare them with what runs"
+        echo "in the cluster. They don't replace a 'kustomize build' or the reconcile job of the SAS Deployment Operator."
+        echo "A finding is a strong hint of a problem; no finding doesn't guarantee the deployment is correct. Only file"
+        echo "names, line numbers and key names are reported, never values."
+        echo
+        # Description of the sections printed below
+        if [[ "$DEPLOYPATH" != 'unavailable' && -d "$DEPLOYPATH" ]]; then
+            echo "1. YAML syntax and structure: syntax errors, duplicate keys (some kustomize versions keep the last value,"
+            echo "   others fail) and patch operations (op, path, value) with mistakes kustomize doesn't report."
+            echo "2. Placeholders not replaced: placeholders from the sas-bases examples, like {{ STORAGE-CLASS }}."
+            echo "3. Missing files and directories referenced by kustomization files: also directories without a kustomization"
+            echo "   file, which kustomize can't read."
+            echo "4. Windows line endings (CRLF) and byte order marks (BOM)."
+            echo "   Checks 1 to 4 cover the files used by the deployment: kustomization.yaml, the files it references and the"
+            echo "   SASDeployment files."
+            echo "5. Files in site-config not used by the deployment: expected for examples and backups, but also the result of"
+            echo "   a file missing from a kustomization.yaml."
+            echo "6. SASDeployment custom resources: the files in userContent compared with \$deploy, and the custom resource in"
+            echo "   the cluster compared with every SASDeployment file from \$deploy (backups included)."
+            echo "7. Deployed release and objects: the release, images and objects of \$deploy (sas-bases, and the output of"
+            echo "   'kustomize build' such as site.yaml) compared with the cluster. Workloads created by operators are left out."
+            echo "8. Release requirements: Kubernetes, Kustomize, ingress controllers, configuration files and patches,"
+            echo "   against the requirements of the release (System Requirements, What's New, Deployment Notes)."
+        else
+            echo "6. SASDeployment custom resources: problems in the files in userContent of the custom resource in the cluster."
+            echo "8. Release requirements: Kubernetes, ingress controllers and removed workloads still in the cluster, against"
+            echo "   the requirements of the release in the cluster (System Requirements, What's New, Deployment Notes)."
+        fi
+        if [[ "$DEPLOYPATH" != 'unavailable' && -d "$DEPLOYPATH" ]]; then
+            deployFiles="$ucRoot/deploy-files"
+            # Files from $deploy (without sas-bases, .git and get-k8s-info temporary directories)
+            ( cd "$DEPLOYPATH" && find . \( -path "*/.get-k8s-info.tmp.*" -o -path "./sas-bases" -o -name ".git" \) -prune -o \
+                ! -type d -printf '%y\t%P\n' 2>> $logfile ) | LC_ALL=C sort -t $'\t' -k2 > "$deployFiles"
+            echo; echo "\$deploy: $displayDeployPath"
+            deploymentUsedFiles
+            while IFS= read -r f; do [[ -n "$f" ]] && usedFiles[$f]=1; done < "$ucRoot/used-files"
+            echo "Files used by the deployment: ${#usedFiles[@]}"
+            # Checks 1 to 4: files used by the deployment
+            yamlFiles=$(awk -F '\t' -v usedFile="$ucRoot/used-files" 'BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
+                $2 ~ /\.ya?ml$/ && ($2 in used) {print $2}' "$deployFiles")
+
+            # Files collected as deployment assets
+            collectedFiles=()
+            while IFS=$'\t' read -r field f; do
+                [[ -n "$f" && -n "${usedFiles[$f]}" ]] && isCollectedAssetPath "./$f" "$field" && collectedFiles+=("$DEPLOYPATH/$f")
+            done < "$deployFiles"
+            checkFiles=()
+            while IFS= read -r f; do [[ -n "$f" && -f "$DEPLOYPATH/$f" ]] && checkFiles+=("$DEPLOYPATH/$f"); done <<< "$yamlFiles"
+            if [[ ${#checkFiles[@]} -gt 0 ]]; then ucYamlCheck "${checkFiles[@]}"; fi
+
+            echo; echo "1. YAML syntax and structure"
+            while IFS= read -r f; do
+                [[ -z "$f" || ! -f "$DEPLOYPATH/$f" ]] && continue
+                findings=$(ucYamlFindings "$DEPLOYPATH/$f")
+                if [[ -n "$findings" ]]; then { echo "   $f"; sed 's/^/     - /' <<< "$findings"; } | ucReportEntry "$f"; fi
+            done <<< "$yamlFiles"
+            ucReportSection "OK: no problems found in $(grep -c . <<< "$yamlFiles") YAML files"
+            total=$((total + n))
+
+            echo; echo "2. Placeholders not replaced"
+            # "<file><TAB><finding>" for all the files at once, then grouped by file
+            if [[ ${#collectedFiles[@]} -gt 0 ]]; then
+                LC_ALL=C awk -v prefix="$DEPLOYPATH/" '
+                    /^[ \t]*#/ { next }
+                    { s = $0; while (match(s, /\{\{ *[A-Za-z0-9_.-]+ *\}\}/)) { print substr(FILENAME, length(prefix) + 1) "\tline " FNR ": " substr(s, RSTART, RLENGTH); s = substr(s, RSTART + RLENGTH) } }' "${collectedFiles[@]}" 2>> $logfile
+            fi | ucReportByFile
+            ucReportSection "OK: no placeholders found"
+            total=$((total + n))
+
+            echo; echo "3. Missing files and directories referenced by kustomization files"
+            kustFiles=$(awk -F '\t' -v usedFile="$ucRoot/used-files" 'BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
+                $2 ~ /(^|\/)(kustomization\.ya?ml|Kustomization)$/ && ($2 in used) {print $2}' "$deployFiles")
+            while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                dir=$(dirname "$DEPLOYPATH/$f")
+                findings=$(kustomizationReferences "$DEPLOYPATH/$f" 2>> $logfile | while IFS=$'\t' read -r field ref; do
+                    if [[ ! -e "$dir/$ref" ]]; then echo "$field: $ref"
+                    # A directory is read through its kustomization file (e.g. an overlay that sas-bases replaced by others)
+                    elif [[ -d "$dir/$ref" && ! -f "$dir/$ref/kustomization.yaml" && ! -f "$dir/$ref/kustomization.yml" && ! -f "$dir/$ref/Kustomization" ]]; then
+                        echo "$field: $ref (directory without a kustomization file)"
+                    fi
+                done)
+                if [[ -n "$findings" ]]; then { echo "   $f"; sed 's/^/     - /' <<< "$findings"; } | ucReportEntry "$f"; fi
+            done <<< "$kustFiles"
+            ucReportSection "OK: all references found in $(grep -c . <<< "$kustFiles") kustomization files"
+            total=$((total + n))
+
+            echo; echo "4. Windows line endings (CRLF) and byte order marks (BOM)"
+            if [[ ${#collectedFiles[@]} -gt 0 ]]; then
+                LC_ALL=C awk -v prefix="$DEPLOYPATH/" '
+                    function flush() { if (f != "" && (crlf || bom)) print f "\t" (crlf ? "CRLF line endings" : "") (crlf && bom ? ", " : "") (bom ? "byte order mark" : "") }
+                    FNR == 1 { flush(); f = substr(FILENAME, length(prefix) + 1); crlf = 0; bom = (substr($0, 1, 3) == "\357\273\277") }
+                    /\r/ { crlf = 1 }
+                    END { flush() }' "${collectedFiles[@]}" 2>> $logfile
+            fi | while IFS=$'\t' read -r f findings; do echo "   $f: $findings" | ucReportEntry "$f"; done
+            ucReportSection "OK: none found"
+            total=$((total + n))
+
+            echo; echo "5. Files in site-config not used by the deployment"
+            unused=$(while IFS=$'\t' read -r field f; do
+                [[ "$f" == site-config/* && -z "${usedFiles[$f]}" ]] && isCollectedAssetPath "./$f" "$field" && echo "   $f"
+            done < "$deployFiles")
+            if [[ -n "$unused" ]]; then echo "$unused"; else echo "   None"; fi
+        else
+            echo; echo "\$deploy: not available"
+        fi
+
+        echo; echo "6. SASDeployment custom resources"
+        n=0; found=0
+        for setDir in "$ucRoot"/asset/* "$ucRoot"/cluster/*; do
+            [[ -d "$setDir" ]] || continue
+            found=$((found + 1))
+            src=$(cat "$setDir/source")
+            if [[ "$setDir" == */asset/* ]]; then echo; echo "   File: $src"; else echo; echo "   Namespace: $src (kubectl get sasdeployments)"; fi
+            if [[ -s "$setDir/crfindings" ]]; then n=$((n + 1)); sed 's/^/     - /' "$setDir/crfindings"; fi
+            if [[ ! -s "$setDir/objects" ]]; then
+                echo "     - $(ucReason "$setDir")"; n=$((n + 1)); continue
+            fi
+            for obj in $(cat "$setDir/objects"); do
+                objDir="$setDir/obj/$obj"
+                keyCount=$(wc -l < "$objDir/keys")
+                echo "     SASDeployment $obj: $keyCount files in userContent"
+                # Findings of the files in userContent (when they aren't identical to the file in $deploy)
+                for (( f = 1; f <= keyCount; f++ )); do
+                    [[ -s "$objDir/warn/$f" ]] || continue
+                    name=$(cat "$objDir/key/$f")
+                    if [[ -n "$deployFiles" ]] && cmp -s "$objDir/raw/$f" "$DEPLOYPATH/$name" 2> /dev/null; then continue; fi
+                    n=$((n + 1)); echo "       $name"; sed 's/^/         - /' "$objDir/warn/$f"
+                done
+                # The cluster object is compared with the same object in every SASDeployment file from $deploy (none of
+                # them is assumed to be the one applied): one line each, the details only for the closest one
+                if [[ "$setDir" == */cluster/* ]]; then
+                    best=''; bestN=-1
+                    for otherDir in "$ucRoot"/asset/*/obj/"$obj"; do
+                        [[ -d "$otherDir" ]] || continue
+                        if [[ -z "$best" ]]; then echo "       Compared with the SASDeployment files from \$deploy:"; fi
+                        read -r d h o <<< "$(ucCompare "$objDir" "$otherDir" count)"
+                        src=$(cat "${otherDir%/obj/*}/source")
+                        if [[ $((d + h + o)) -eq 0 ]]; then
+                            echo "         $src: same files, same content <- matches the cluster (currently applied)"
+                        else
+                            echo "         $src: $d different, $h only in the cluster, $o only in the file"
+                        fi
+                        if [[ $bestN -lt 0 || $((d + h + o)) -lt $bestN ]]; then best="$otherDir"; bestN=$((d + h + o)); fi
+                    done
+                    if [[ $bestN -gt 0 ]]; then
+                        echo "       None of them matches the cluster. Closest: $(cat "${best%/obj/*}/source")"
+                        ucCompare "$objDir" "$best"
+                    fi
+                fi
+                # Compared with the current files
+                if [[ -n "$deployFiles" ]]; then
+                    echo "       Compared with \$deploy:"
+                    ucCompare "$objDir" ''
+                fi
+            done
+        done
+        if [[ $found -eq 0 ]]; then echo; echo "   No SASDeployment custom resources found"
+        elif [[ $n -eq 0 ]]; then echo; echo "   OK: no problems found"; fi
+        total=$((total + n))
+        if [[ -n "$deployFiles" ]]; then
+            deployedReport
+            releaseReport
+        else
+            releaseReport
+        fi
+        echo; echo "Total: $total file(s) with findings$( [[ $((n7 + n8)) -gt 0 ]] && echo ", $((n7 + n8)) finding(s) about the deployed release, objects and requirements")"
+    } > "$report" 2>> $logfile
+}
+# --- Deployed release and objects (report section 7) ------------------------------------------------------------------
+# Objects of manifests (kustomize build output) or of the cluster (collected JSON), parsed by kubectl. Lines:
+#   OBJ  <kind> <namespace> <name> <value of the label sas.com/admin> <kind of the controller (ownerReferences)>
+#   IMG  <kind>/<name> <container> <image>
+#   REF  <kind>/<name> <name of a ConfigMap or Secret used by the pods>
+#   META <ConfigMap name> <key> <value>   (only sas-deployment-metadata ConfigMaps)
+ucObjTemplate=$(
+    M='"map[string]interface {}"'; T='{{"\t"}}'; N='{{"\n"}}'; W="{{\$k}}/{{\$n}}"
+    c="IMG${T}${W}${T}{{.name}}${T}{{.image}}${N}"
+    c+="{{range .envFrom}}{{if .configMapRef}}REF${T}${W}${T}{{.configMapRef.name}}${N}{{end}}{{if .secretRef}}REF${T}${W}${T}{{.secretRef.name}}${N}{{end}}{{end}}"
+    c+="{{range .env}}{{if .valueFrom}}{{if .valueFrom.configMapKeyRef}}REF${T}${W}${T}{{.valueFrom.configMapKeyRef.name}}${N}{{end}}{{if .valueFrom.secretKeyRef}}REF${T}${W}${T}{{.valueFrom.secretKeyRef.name}}${N}{{end}}{{end}}{{end}}"
+    printf '%s' "{{\$k := .kind}}{{\$n := \"\"}}{{\$ns := \"\"}}{{\$sa := \"\"}}{{\$own := \"\"}}"
+    printf '%s' "{{if eq (printf \"%T\" .metadata) $M}}{{\$n = .metadata.name}}{{if .metadata.namespace}}{{\$ns = .metadata.namespace}}{{end}}"
+    printf '%s' "{{if eq (printf \"%T\" .metadata.labels) $M}}{{with index .metadata.labels \"sas.com/admin\"}}{{\$sa = .}}{{end}}{{end}}"
+    printf '%s' "{{if eq (printf \"%T\" .metadata.ownerReferences) \"[]interface {}\"}}{{range .metadata.ownerReferences}}{{if eq (printf \"%T\" .) $M}}{{if .controller}}{{\$own = .kind}}{{end}}{{end}}{{end}}{{end}}{{end}}"
+    printf '%s' "OBJ${T}{{\$k}}${T}{{\$ns}}${T}{{\$n}}${T}{{\$sa}}${T}{{\$own}}${N}"
+    printf '%s' "{{if eq (printf \"%v\" \$k) \"ConfigMap\"}}{{if ge (len (printf \"%v\" \$n)) 23}}{{if eq (slice (printf \"%v\" \$n) 0 23) \"sas-deployment-metadata\"}}"
+    printf '%s' "{{if eq (printf \"%T\" .data) $M}}{{range \$dk, \$dv := .data}}META${T}{{\$n}}${T}{{\$dk}}${T}{{\$dv}}${N}{{end}}{{end}}{{end}}{{end}}{{end}}"
+    printf '%s' "{{\$ps := \"\"}}{{if eq (printf \"%T\" .spec) $M}}{{if eq (printf \"%T\" .spec.template) $M}}{{if eq (printf \"%T\" .spec.template.spec) $M}}{{\$ps = .spec.template.spec}}{{end}}"
+    printf '%s' "{{else if eq (printf \"%T\" .spec.jobTemplate) $M}}{{if eq (printf \"%T\" .spec.jobTemplate.spec) $M}}{{if eq (printf \"%T\" .spec.jobTemplate.spec.template) $M}}{{if eq (printf \"%T\" .spec.jobTemplate.spec.template.spec) $M}}{{\$ps = .spec.jobTemplate.spec.template.spec}}{{end}}{{end}}{{end}}{{end}}{{end}}"
+    printf '%s' "{{if eq (printf \"%T\" .template) $M}}{{if eq (printf \"%T\" .template.spec) $M}}{{\$ps = .template.spec}}{{end}}{{end}}"
+    printf '%s' "{{if \$ps}}{{range \$ps.containers}}$c{{end}}{{range \$ps.initContainers}}$c{{end}}"
+    printf '%s' "{{range \$ps.volumes}}{{if .configMap}}REF${T}${W}${T}{{.configMap.name}}${N}{{end}}{{if .secret}}REF${T}${W}${T}{{.secret.secretName}}${N}{{end}}"
+    printf '%s' "{{if .projected}}{{range .projected.sources}}{{if .configMap}}REF${T}${W}${T}{{.configMap.name}}${N}{{end}}{{if .secret}}REF${T}${W}${T}{{.secret.name}}${N}{{end}}{{end}}{{end}}{{end}}{{end}}"
+)
+# Objects of files ($2...) into $1. Files kubectl can't read are skipped (their names are added to $1.failed).
+function ucObjects {
+    local objOut="$1" f args=()
+    shift
+    : > "$objOut"; : > "$objOut.failed"
+    for f in "$@"; do [[ -s "$f" ]] && args+=(-f "$f"); done
+    [[ ${#args[@]} -gt 0 ]] || return 0
+    if ucKubectlParseArgs "$ucObjTemplate" "${args[@]}" > "$objOut" 2>> $logfile; then return 0; fi
+    : > "$objOut"
+    for f in "$@"; do
+        [[ -s "$f" ]] || continue
+        ucKubectlParseArgs "$ucObjTemplate" -f "$f" >> "$objOut" 2>> $logfile || printf '%s\n' "$f" >> "$objOut.failed"
+    done
+}
+# As ucKubectlParse, with the -f arguments given ($2...)
+function ucKubectlParseArgs {
+    local tpl="$1"; shift
+    env -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy NO_PROXY=127.0.0.1 no_proxy=127.0.0.1 \
+        $KUBECTLCMD --kubeconfig="$ucRoot/kubeconfig" --cache-dir="$ucRoot/kcache" --request-timeout=2s \
+        label --local "$@" get-k8s-info=parsed -o go-template="$tpl"
+}
+# Values of a YAML file that isn't a Kubernetes object ($1), printed by a go-template ($2) applied to its documents (.doc)
+function ucDocValues {
+    LC_ALL=C awk 'function hdr() { n++; printf "apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: w%d\ndoc:\n", n }
+        BEGIN { hdr() } /^---([ \t].*)?$/ { print "---"; hdr(); next } { print "  " $0 } END { print "---" }' "$1" > "$ucRoot/docvalues.yaml"
+    ucKubectlParse "$ucRoot/docvalues.yaml" "$2" 2>> $logfile
+    rm -f "$ucRoot/docvalues.yaml"
+}
+# Release information "<NAME|VERSION|RELEASE|DISPLAY_NAME><TAB><value>" from SAS_CADENCE_* keys (stdin: "<key><TAB><value>")
+function ucCadenceKeys {
+    LC_ALL=C awk -F '\t' '{ k = toupper($1); sub(/^SAS_CADENCE_/, "", k); if (k ~ /^(NAME|VERSION|RELEASE|DISPLAY_NAME)$/ && $2 != "") print k "\t" $2 }'
+}
+# Section 7: what $deploy describes compared with what runs in the cluster
+function deployedReport {
+    local dir="$ucRoot/deployed" ns='' nsHow='' f rel m manifests=() clusterFiles=() k v line used crRel newer count
+    local -A seen
+    n7=0
+    mkdir -p "$dir"
+    echo; echo "7. Deployed release and objects"
+    # Built manifests: files with a generated sas-deployment-metadata ConfigMap (kustomize adds a hash to its name)
+    while IFS=$'\t' read -r k f; do
+        [[ "$k" == 'f' && ( "$f" == *.yaml || "$f" == *.yml ) && "$f" != sas-bases/* ]] && manifests+=("$DEPLOYPATH/$f")
+    done < "$ucRoot/deploy-files"
+    if [[ ${#manifests[@]} -gt 0 ]]; then
+        mapfile -t manifests < <(grep -lE '^  name: sas-deployment-metadata-[a-z0-9]{6,}$' "${manifests[@]}" 2>> $logfile)
+    fi
+    for m in "${manifests[@]}"; do
+        ucObjects "$dir/m$(ucSetId "$m")" "$m"
+    done
+    # Release information in $deploy (also used by section 8 and the upgrade checks)
+    : > "$dir/release"
+    if [[ -f "$DEPLOYPATH/sas-bases/.orchestration/cadence.yaml" ]]; then
+        ucDocValues "$DEPLOYPATH/sas-bases/.orchestration/cadence.yaml" '{{if eq (printf "%T" .doc) "map[string]interface {}"}}{{if eq (printf "%T" .doc.spec) "map[string]interface {}"}}{{range $k, $v := .doc.spec}}{{$k}}{{"\t"}}{{$v}}{{"\n"}}{{end}}{{end}}{{end}}' | \
+            LC_ALL=C awk -F '\t' '{ k = toupper($1); if (k == "DISPLAYNAME") k = "DISPLAY_NAME"; if (k ~ /^(NAME|VERSION|RELEASE|DISPLAY_NAME)$/ && $2 != "") print "sas-bases/.orchestration/cadence.yaml\t" k "\t" $2 }' >> "$dir/release"
+    # Older releases: the literals of the sas-deployment-metadata generator
+    elif [[ -f "$DEPLOYPATH/sas-bases/base/configmaps.yaml" ]]; then
+        ucDocValues "$DEPLOYPATH/sas-bases/base/configmaps.yaml" '{{if eq (printf "%T" .doc) "map[string]interface {}"}}{{if eq (printf "%T" .doc.metadata) "map[string]interface {}"}}{{if eq (printf "%v" .doc.metadata.name) "sas-deployment-metadata"}}{{range .doc.literals}}{{.}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}' | \
+            sed 's/=/\t/' | ucCadenceKeys | sed 's|^|sas-bases/base/configmaps.yaml\t|' >> "$dir/release"
+    fi
+    for f in "$ucRoot"/asset/*/source; do
+        [[ -f "$f" ]] || continue
+        crRel=$(cat "$f")
+        ucKubectlParse "$DEPLOYPATH/$crRel" '{{if eq (printf "%v" .kind) "SASDeployment"}}{{if eq (printf "%T" .spec) "map[string]interface {}"}}NAME{{"\t"}}{{.spec.cadenceName}}{{"\n"}}VERSION{{"\t"}}{{.spec.cadenceVersion}}{{"\n"}}RELEASE{{"\t"}}{{.spec.cadenceRelease}}{{"\n"}}{{end}}{{end}}' 2>> $logfile | \
+            grep -v $'\t<no value>$' | LC_ALL=C awk -F '\t' -v f="$crRel" '$2 != "" { print f "\t" $1 "\t" $2 }' >> "$dir/release"
+    done
+    for m in "${manifests[@]}"; do
+        rel="${m#$DEPLOYPATH/}"
+        LC_ALL=C awk -F '\t' '$1 == "META" { print $3 "\t" $4 }' "$dir/m$(ucSetId "$m")" | ucCadenceKeys | sed "s|^|$rel\t|" | sort -u >> "$dir/release"
+    done
+    # Namespace: from the manifests, from kustomization.yaml, or the only Viya namespace collected
+    if [[ ${#manifests[@]} -gt 0 ]]; then
+        ns=$(cat "$dir"/m* 2> /dev/null | awk -F '\t' '$1 == "OBJ" && $3 != "" { c[$3]++ } END { for (n in c) if (c[n] > max) { max = c[n]; best = n } print best }')
+        nsHow='namespace of the objects in the built manifest'
+    fi
+    if [[ -z "$ns" ]]; then
+        ns=$(ucDocValues "$DEPLOYPATH/kustomization.yaml" '{{if eq (printf "%T" .doc) "map[string]interface {}"}}{{if .doc.namespace}}{{.doc.namespace}}{{end}}{{end}}' | head -1)
+        nsHow='namespace field of kustomization.yaml'
+    fi
+    if [[ -z "$ns" ]]; then
+        for f in "$TEMPDIR"/kubernetes/*/json/configmaps.json; do
+            [[ -f "$f" ]] && grep -q '"name": "sas-deployment-metadata' "$f" 2> /dev/null && { ns="${f%/json/configmaps.json}"; ns="${ns##*/}"; count=$((count + 1)); }
+        done
+        if [[ ${count:-0} -gt 1 ]]; then ns=''; fi
+        nsHow='the only Viya namespace collected'
+    fi
+    if [[ -z "$ns" ]]; then
+        echo; echo "   Skipped: the namespace of this deployment couldn't be determined (no namespace in kustomization.yaml)."
+        return
+    fi
+    if [[ ! -d "$TEMPDIR/kubernetes/$ns/json" ]]; then
+        echo; echo "   Skipped: namespace $ns ($nsHow) wasn't collected."
+        return
+    fi
+    echo "   Namespace: $ns ($nsHow)"
+    printf '%s\n' "$ns" > "$dir/ns"
+    for f in configmaps cronjobs daemonsets deployments horizontalpodautoscalers persistentvolumeclaims poddisruptionbudgets podtemplates \
+             rolebindings roles serviceaccounts services statefulsets; do
+        clusterFiles+=("$TEMPDIR/kubernetes/$ns/json/$f.json")
+    done
+    # Cluster-scoped objects (CRDs can be large): only to compare with a built manifest
+    if [[ ${#manifests[@]} -gt 0 ]]; then
+        for f in clusterroles clusterrolebindings customresourcedefinitions; do clusterFiles+=("$TEMPDIR/kubernetes/clusterwide/json/$f.json"); done
+    fi
+    ucObjects "$dir/cluster" "${clusterFiles[@]}"
+    # Kinds that can be compared: the collected files that kubectl could read
+    : > "$dir/kinds"
+    for f in "${clusterFiles[@]}"; do
+        [[ -s "$f" ]] && ! grep -qxF "$f" "$dir/cluster.failed" && printf '%s\n' "${f##*/}" >> "$dir/kinds"
+    done
+
+    # Release
+    echo; echo "   Release"
+    # Cluster: the sas-deployment-metadata ConfigMaps, and the number of workloads using each one (kustomize gives it a new
+    # name when its content changes)
+    used=$(LC_ALL=C awk -F '\t' '$1 == "REF" && $3 ~ /^sas-deployment-metadata/ && !(($2, $3) in s) { s[$2, $3] = 1; c[$3]++ }
+        END { for (n in c) if (c[n] > max) { max = c[n]; best = n } print best }' "$dir/cluster")
+    printf '%s\n' "$used" > "$dir/used"
+    LC_ALL=C awk -F '\t' '
+        $1 == "REF" && $3 ~ /^sas-deployment-metadata/ && !(($2, $3) in s) { s[$2, $3] = 1; c[$3]++ }
+        $1 == "META" { k = toupper($3); sub(/^SAS_CADENCE_/, "", k); if (k ~ /^(NAME|VERSION|RELEASE|DISPLAY_NAME)$/ && $4 != "") { m[++n] = $2 "\t" k "\t" $4; cms[$2] = 1 } }
+        END {
+            for (i = 1; i <= n; i++) print "cluster:" m[i]
+            for (x in cms) print "cluster:" x "\tUSE\t" ((x in c) ? "used by " c[x] " workload(s)" : "not used by any workload")
+        }' "$dir/cluster" | sort -u >> "$dir/release"
+    if [[ ! -s "$dir/release" ]]; then
+        echo "     No release information found (no sas-bases, SASDeployment file, built manifest or sas-deployment-metadata)."
+    else
+        LC_ALL=C awk -F '\t' -v used="cluster:$used" '
+            { if (!($1 in seen)) { seen[$1] = 1; order[++n] = $1 } v[$1, $2] = $3 }
+            function show(s,   t) {
+                t = ((s, "DISPLAY_NAME") in v) ? v[s, "DISPLAY_NAME"] : (((s, "NAME") in v) ? v[s, "NAME"] : "") (((s, "VERSION") in v) ? " " v[s, "VERSION"] : "")
+                if ((s, "RELEASE") in v) t = t (t != "" ? ", " : "") "release " v[s, "RELEASE"]
+                if ((s, "USE") in v) t = t " (" v[s, "USE"] ")"
+                return t
+            }
+            END {
+                # No workload uses a sas-deployment-metadata ConfigMap: the last one (sorted by name) is compared
+                if (used == "cluster:") for (i = 1; i <= n; i++) if (order[i] ~ /^cluster:/) used = order[i]
+                for (i = 1; i <= n; i++) {
+                    s = order[i]; label = s
+                    if (s ~ /^cluster:/) { sub(/^cluster:/, "", label); label = "cluster, ConfigMap " label } else label = "$deploy, " s
+                    print "     " label ":"; print "         " show(s)
+                }
+                split("NAME VERSION RELEASE", ks, " ")
+                for (i = 1; i <= n; i++) {
+                    s = order[i]; if (s ~ /^cluster:/) continue
+                    d = ""
+                    for (j = 1; j <= 3; j++) { k = ks[j]; if (((s, k) in v) && ((used, k) in v) && tolower(v[s, k]) != tolower(v[used, k])) d = d (d == "" ? "" : ", ") tolower(k) " " v[s, k] " (cluster: " v[used, k] ")" }
+                    if (d == "") continue
+                    if (!(d in files)) dOrder[++dn] = d
+                    files[d] = files[d] (d in files && files[d] != "" ? ", " : "") s
+                }
+                for (i = 1; i <= dn; i++) {
+                    print "     - The cluster runs another release than " files[dOrder[i]] ":"
+                    print "         " dOrder[i]
+                }
+            }' "$dir/release" | tee "$dir/release.report"
+        n7=$((n7 + $(grep -c '^     - ' "$dir/release.report")))
+    fi
+
+    # Images compared with the release in $deploy (sas-bases)
+    if [[ -f "$DEPLOYPATH/sas-bases/.orchestration/images.yaml" ]]; then
+        echo; echo "   Images compared with sas-bases/.orchestration/images.yaml"
+        ucDocValues "$DEPLOYPATH/sas-bases/.orchestration/images.yaml" '{{if eq (printf "%T" .doc) "map[string]interface {}"}}{{if eq (printf "%T" .doc.spec) "map[string]interface {}"}}{{if eq (printf "%T" .doc.spec.images) "map[string]interface {}"}}{{range $k, $v := .doc.spec.images}}{{$v}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}' > "$dir/images"
+        LC_ALL=C awk -F '\t' '
+            # Image name without the registry, and its tag or digest
+            function split2(img, r,   p, s) { s = img; p = index(s, "@"); if (p) { r[2] = substr(s, p + 1); s = substr(s, 1, p - 1) } else r[2] = ""
+                sub(/^.*\//, "", s); p = index(s, ":"); if (p) { if (r[2] == "") r[2] = substr(s, p + 1); s = substr(s, 1, p - 1) } r[1] = s }
+            FILENAME == ARGV[1] { if ($0 != "") { split2($0, r); want[r[1]] = r[2] } next }
+            $1 == "OBJ" { sas[$2 "/" $4] = ($5 != ""); next }
+            $1 == "IMG" { split2($4, r); if (!(r[1] in want)) next; total++
+                if (want[r[1]] != r[2]) { bad++; if (bad <= 25) list[bad] = "       " $2 " (" $3 "): " r[1] " " r[2] " instead of " want[r[1]] } }
+            END {
+                if (total == 0) { print "     No container of the cluster uses an image listed in images.yaml."; exit }
+                if (bad == 0) { print "     OK: the " total " containers with SAS images use the images of this release"; exit }
+                print "     - " bad " of " total " containers use other images than this release (an update not applied, or not finished):"
+                for (i = 1; i <= bad && i <= 25; i++) print list[i]
+                if (bad > 25) print "       ... and " (bad - 25) " more"
+            }' "$dir/images" "$dir/cluster" | tee "$dir/images.report"
+        n7=$((n7 + $(grep -c '^     - ' "$dir/images.report")))
+    fi
+
+    # Built manifests compared with the cluster
+    echo; echo "   Output of 'kustomize build' in \$deploy"
+    if [[ ${#manifests[@]} -eq 0 ]]; then
+        echo "     None found"
+        return
+    fi
+    for m in "${manifests[@]}"; do
+        rel="${m#$DEPLOYPATH/}"
+        echo "     $rel (modified $(date -r "$m" '+%Y-%m-%d %H:%M' 2> /dev/null))"
+        if [[ -s "$dir/m$(ucSetId "$m").failed" || ! -s "$dir/m$(ucSetId "$m")" ]]; then
+            echo "       - Can't be read by kubectl (see section 1)"; n7=$((n7 + 1)); continue
+        fi
+        # Files changed after the build
+        newer=$( cd "$DEPLOYPATH" && find kustomization.yaml site-config -path '*/.get-k8s-info.tmp.*' -prune -o -type f -newer "$m" -print 2>> $logfile | LC_ALL=C sort )
+        if [[ -n "$newer" ]]; then
+            count=$(grep -c . <<< "$newer")
+            echo "       - $count file(s) changed after it was built (it doesn't include these changes):"
+            head -10 <<< "$newer" | sed 's/^/           /'; if [[ $count -gt 10 ]]; then echo "           ... and $((count - 10)) more"; fi
+            n7=$((n7 + 1))
+        fi
+        if [[ -d "$DEPLOYPATH/sas-bases" ]] && [[ -n "$(find "$DEPLOYPATH/sas-bases" -type f -newer "$m" -print -quit 2>> $logfile)" ]]; then
+            echo "       - sas-bases was replaced after it was built (built with another release?)"; n7=$((n7 + 1))
+        fi
+        LC_ALL=C awk -F '\t' -v ns="$ns" -v kindsFile="$dir/kinds" '
+            BEGIN {
+                # Collected file of each kind
+                split("ConfigMap configmaps CronJob cronjobs DaemonSet daemonsets Deployment deployments HorizontalPodAutoscaler horizontalpodautoscalers PersistentVolumeClaim persistentvolumeclaims PodDisruptionBudget poddisruptionbudgets PodTemplate podtemplates RoleBinding rolebindings Role roles ServiceAccount serviceaccounts Service services StatefulSet statefulsets ClusterRole clusterroles ClusterRoleBinding clusterrolebindings CustomResourceDefinition customresourcedefinitions", a, " ")
+                for (i = 1; i in a; i += 2) file[a[i]] = a[i + 1] ".json"
+                while ((getline l < kindsFile) > 0) collected[l] = 1
+                workload["Deployment"] = workload["StatefulSet"] = workload["CronJob"] = workload["DaemonSet"] = 1
+            }
+            FILENAME == ARGV[1] {
+                if ($1 == "OBJ") { if ($3 != "" && $3 != ns) next; key = $2 "\t" $4; mObj[key] = $5; mOrder[++mn] = key }
+                else if ($1 == "IMG") { if (!(($2 "\t" $3) in mImg)) iOrder[++in_] = $2 "\t" $3; mImg[$2 "\t" $3] = $4 }
+                else if ($1 == "REF") { if (!($2 in mRef)) wOrder[++wn] = $2; mRef[$2] = mRef[$2] "\t" $3 }
+                next
+            }
+            $1 == "OBJ" { key = $2 "\t" $4; if (!(key in cObj)) cOrder[++cn] = key; cObj[key] = $5; cOwn[key] = $6; if ($2 == "ConfigMap") cBase[base($4)] = 1 }
+            $1 == "IMG" { cImg[$2 "\t" $3] = $4 }
+            $1 == "REF" { cRef[$2] = cRef[$2] "\t" $3 }
+            function base(s) { sub(/-[a-z0-9]+$/, "", s); return s }
+            END {
+                # In the manifest, not in the cluster (by sas.com/admin, the selector of each kubectl apply step)
+                for (i = 1; i <= mn; i++) {
+                    key = mOrder[i]; split(key, kn, "\t")
+                    if (!(kn[1] in file) || !(file[kn[1]] in collected) || (key in cObj)) continue
+                    # Generated ConfigMap with another hash: see the generated names below
+                    if (kn[1] == "ConfigMap" && match(kn[2], /-[a-z0-9]+$/) && RLENGTH == 11 && (base(kn[2]) in cBase)) { otherHash++; continue }
+                    missing++; step = (mObj[key] != "" ? mObj[key] : "no sas.com/admin label"); byStep[step]++
+                    if (missing <= 30) mList[missing] = "           " kn[1] " " kn[2] " (" step ")"
+                }
+                if (missing) {
+                    s = ""; split("cluster-wide cluster-local namespace", so, " ")
+                    for (j = 1; j <= 3; j++) if (so[j] in byStep) { s = s (s == "" ? "" : ", ") so[j] ": " byStep[so[j]]; delete byStep[so[j]] }
+                    for (st in byStep) s = s (s == "" ? "" : ", ") st ": " byStep[st]
+                    print "       - " missing " object(s) not in the cluster (" s "). Was each kubectl apply step run?"
+                    for (i = 1; i <= missing && i <= 30; i++) print mList[i]
+                    if (missing > 30) print "           ... and " (missing - 30) " more"
+                }
+                # In the cluster, not in the manifest (SAS workloads only, without those created by a controller, e.g. an operator)
+                for (i = 1; i <= cn; i++) {
+                    key = cOrder[i]; split(key, kn, "\t")
+                    if (!(kn[1] in workload) || cObj[key] == "" || cOwn[key] != "" || (key in mObj)) continue
+                    extra++; if (extra <= 30) eList[extra] = "           " kn[1] " " kn[2]
+                }
+                if (extra) {
+                    print "       - " extra " SAS workload(s) in the cluster aren\047t in it (from another release or component, not pruned?):"
+                    for (i = 1; i <= extra && i <= 30; i++) print eList[i]
+                    if (extra > 30) print "           ... and " (extra - 30) " more"
+                }
+                # Generated ConfigMaps and Secrets used by the workloads: same name, other hash
+                for (i = 1; i <= wn; i++) {
+                    w = wOrder[i]; if (!(w in cRef)) continue
+                    nm = split(mRef[w], mr, "\t"); nc = split(cRef[w], cr, "\t"); delete inC
+                    for (j = 2; j <= nc; j++) inC[cr[j]] = 1
+                    for (j = 2; j <= nm; j++) {
+                        if (mr[j] in inC) continue
+                        for (q = 2; q <= nc; q++) if (base(cr[q]) == base(mr[j]) && cr[q] != mr[j]) {
+                            if (!(w in genSeen)) { genSeen[w] = 1; gen++; if (gen <= 20) gList[gen] = "           " w ": " cr[q] " in the cluster, " mr[j] " in the file" }
+                            break
+                        }
+                    }
+                }
+                if (gen) {
+                    print "       - " gen " workload(s) use other generated ConfigMaps/Secrets than the file (it was built again after the"
+                    print "         last apply, or wasn\047t applied):"
+                    for (i = 1; i <= gen && i <= 20; i++) print gList[i]
+                    if (gen > 20) print "           ... and " (gen - 20) " more"
+                }
+                # Images
+                for (i = 1; i <= in_; i++) if (((c = iOrder[i]) in cImg) && cImg[c] != mImg[c]) { img++; if (img <= 20) { split(c, wc, "\t"); iList[img] = "           " wc[1] " (" wc[2] "): " cImg[c] " in the cluster, " mImg[c] " in the file" } }
+                if (img) {
+                    print "       - " img " container(s) run other images than the file:"
+                    for (i = 1; i <= img && i <= 20; i++) print iList[i]
+                    if (img > 20) print "           ... and " (img - 20) " more"
+                }
+                if (otherHash) print "       - " otherHash " generated ConfigMap(s) of the file exist in the cluster with another hash (other content)"
+                if (!missing && !extra && !gen && !img && !otherHash) print "         OK: the objects, generated ConfigMaps/Secrets and images in the cluster match it"
+            }' "$dir/m$(ucSetId "$m")" "$dir/cluster" | tee "$dir/m.report"
+        n7=$((n7 + $(grep -c '^       - ' "$dir/m.report")))
+    done
+}
+# --- Release requirements (report section 8) --------------------------------------------------------------------------
+# awk functions shared by the release checks: version numbers, release ids (S:YYYY.MM Stable, L:YYYY.MM LTS) and names
+ucAwkRel='
+function vnum(v,   a) { split(v, a, "."); return a[1] * 100 + a[2] }
+function semver(v,   a, n, i, r) { sub(/^v/, "", v); n = split(v, a, "."); r = 0; for (i = 1; i <= 3; i++) r = r * 1000 + (i <= n ? a[i] + 0 : 0); return r }
+function relname(id) { return (substr(id, 1, 1) == "L" ? "LTS " : "Stable ") substr(id, 3) }
+function relid(name, ver,   a) {
+    name = tolower(name)
+    if (name ~ /lts/) p = "L:"; else if (name ~ /stable/) p = "S:"; else return ""
+    if (!match(ver, /^[0-9]+\.[0-9]+$/)) return ""
+    split(ver, a, "."); return p (ver == "2022.1" ? ver : a[1] "." sprintf("%02d", a[2]))
+}
+function inranges(n, r,   p, i, b, k) { k = split(r, p, ","); for (i = 1; i <= k; i++) { if (split(p[i], b, "-") == 2) { if (n >= b[1] && n <= b[2]) return 1 } else if (n == p[i] + 0) return 1 } return 0 }
+'
+# Rules table, once per run
+function ucRulesFile {
+    [[ -s "$ucRoot/rules.tsv" ]] || ucRules > "$ucRoot/rules.tsv"
+}
+# Release of $deploy and of the cluster: "<assets id> <source> <cluster id> <ConfigMap>", separated by \037 (from section 7)
+function ucReleaseIds {
+    local dir="$ucRoot/deployed"
+    [[ -f "$dir/release" ]] || { printf '\037\037\037\n'; return; }
+    LC_ALL=C awk -F '\t' -v used="cluster:$(cat "$dir/used" 2> /dev/null)" "$ucAwkRel"'
+        { v[$1, $2] = $3; if (!($1 in seen)) { seen[$1] = 1; o[++n] = $1 } }
+        function sid(s) { return ((s, "NAME") in v && (s, "VERSION") in v) ? relid(v[s, "NAME"], v[s, "VERSION"]) : "" }
+        END {
+            if (used == "cluster:") for (i = 1; i <= n; i++) if (o[i] ~ /^cluster:/) used = o[i]
+            for (i = 1; i <= n; i++) if (o[i] !~ /^cluster:/ && (a = sid(o[i])) != "") { src = o[i]; break }
+            printf "%s\037%s\037%s\037%s\n", a, src, sid(used), substr(used, 9)
+        }' "$dir/release"
+}
+# Workloads targeted by the patches of files ($@, relative to $DEPLOYPATH): "<file><TAB><kind><TAB><name>"
+# (PatchTransformer and kustomization patches targets, and the workloads defined by strategic merge patches)
+function ucPatchTargets {
+    local f i=0 M='"map[string]interface {}"' T='{{"\t"}}' N='{{"\n"}}' tpl
+    tpl="{{\$n := .metadata.name}}{{\$d := .doc}}{{if eq (printf \"%T\" \$d) $M}}"
+    tpl+="{{if eq (printf \"%v\" \$d.kind) \"PatchTransformer\"}}{{if eq (printf \"%T\" \$d.target) $M}}{{\$n}}${T}{{\$d.target.kind}}${T}{{\$d.target.name}}${T}{{\$d.target.labelSelector}}${N}{{end}}{{end}}"
+    tpl+="{{if eq (printf \"%T\" \$d.patches) \"[]interface {}\"}}{{range \$d.patches}}{{if eq (printf \"%T\" .) $M}}{{if eq (printf \"%T\" .target) $M}}{{\$n}}${T}{{.target.kind}}${T}{{.target.name}}${T}{{.target.labelSelector}}${N}{{end}}{{end}}{{end}}{{end}}"
+    tpl+="{{if eq (printf \"%T\" \$d.patchesJson6902) \"[]interface {}\"}}{{range \$d.patchesJson6902}}{{if eq (printf \"%T\" .) $M}}{{if eq (printf \"%T\" .target) $M}}{{\$n}}${T}{{.target.kind}}${T}{{.target.name}}${N}{{end}}{{end}}{{end}}{{end}}"
+    tpl+="{{if or (eq (printf \"%v\" \$d.kind) \"Deployment\") (eq (printf \"%v\" \$d.kind) \"StatefulSet\") (eq (printf \"%v\" \$d.kind) \"DaemonSet\") (eq (printf \"%v\" \$d.kind) \"CronJob\")}}{{if eq (printf \"%T\" \$d.metadata) $M}}{{\$n}}${T}{{\$d.kind}}${T}{{\$d.metadata.name}}${N}{{end}}{{end}}{{end}}"
+    : > "$ucRoot/targets.yaml"; : > "$ucRoot/targets.files"
+    for f in "$@"; do
+        i=$((i + 1)); printf '%s\t%s\n' "$i" "$f" >> "$ucRoot/targets.files"
+        LC_ALL=C awk -v i="$i" 'function hdr() { n++; printf "apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: f%d-%d\ndoc:\n", i, n }
+            BEGIN { hdr() } /^---([ \t].*)?$/ { print "---"; hdr(); next } { print "  " $0 } END { print "---" }' "$DEPLOYPATH/$f" >> "$ucRoot/targets.yaml"
+    done
+    [[ $i -gt 0 ]] || return 0
+    # Files with invalid YAML (reported in section 1) make the whole parse fail: then each file is parsed separately
+    if ! ucKubectlParse "$ucRoot/targets.yaml" "$tpl" > "$ucRoot/targets.out" 2>> $logfile; then
+        : > "$ucRoot/targets.out"
+        for f in "$@"; do
+            LC_ALL=C awk 'function hdr() { n++; printf "apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: f%d-%d\ndoc:\n", i, n }
+                BEGIN { hdr() } /^---([ \t].*)?$/ { print "---"; hdr(); next } { print "  " $0 } END { print "---" }' i="$(awk -F '\t' -v f="$f" '$2 == f { print $1; exit }' "$ucRoot/targets.files")" "$DEPLOYPATH/$f" > "$ucRoot/target1.yaml"
+            ucKubectlParse "$ucRoot/target1.yaml" "$tpl" >> "$ucRoot/targets.out" 2>> $logfile
+        done
+    fi
+    LC_ALL=C awk -F '\t' 'FILENAME == ARGV[1] { file[$1] = $2; next }
+        {
+            split($1, a, "-"); i = substr(a[1], 2); kind = ($2 == "<no value>" ? "" : $2); name = ($3 == "<no value>" ? "" : $3)
+            # Label selectors like app=sas-model-repository
+            if (name == "" && $4 != "" && $4 != "<no value>" && match($4, /app(\.kubernetes\.io\/name)?=[a-z0-9-]+/)) { name = substr($4, RSTART, RLENGTH); sub(/^.*=/, "", name) }
+            if (name != "") print file[i] "\t" kind "\t" name
+        }' "$ucRoot/targets.files" "$ucRoot/targets.out" | LC_ALL=C sort -u
+    rm -f "$ucRoot/targets.yaml" "$ucRoot/target1.yaml" "$ucRoot/targets.out" "$ucRoot/targets.files"
+}
+# Settings of a sas-pyconfig change-configuration.yaml file ($1): "<setting><TAB><value>"
+function ucPyconfigSettings {
+    local q
+    while IFS= read -r q; do
+        [[ -n "$q" ]] || continue
+        { printf 'apiVersion: v1\nkind: GetK8sInfoWrapper\nmetadata:\n  name: p\ndoc:\n'; ucDecode "$q" | LC_ALL=C awk '{ print "  " $0 }'; } > "$ucRoot/pyconfig.yaml"
+        ucKubectlParse "$ucRoot/pyconfig.yaml" '{{if eq (printf "%T" .doc) "[]interface {}"}}{{range .doc}}{{if eq (printf "%T" .) "map[string]interface {}"}}{{.path}}{{"\t"}}{{printf "%v" .value}}{{"\n"}}{{end}}{{end}}{{end}}' 2>> $logfile
+    done < <(ucDocValues "$1" '{{if eq (printf "%T" .doc) "map[string]interface {}"}}{{if eq (printf "%v" .doc.kind) "PatchTransformer"}}{{if eq (printf "%T" .doc.patch) "string"}}{{printf "%q" .doc.patch}}{{"\n"}}{{end}}{{end}}{{end}}') | \
+        LC_ALL=C awk -F '\t' '$1 ~ /^\/data\// { v = $0; sub(/^[^\t]*\t/, "", v); gsub(/[ \t]+/, " ", v); sub(/^ /, "", v); sub(/ $/, "", v); print substr($1, 7) "\t" v }'
+    rm -f "$ucRoot/pyconfig.yaml"
+}
+# Kubernetes minor versions of the cluster from the collected data: "server|node<TAB><minor>"
+function ucK8sData {
+    LC_ALL=C awk '/^serverVersion:/ { s = 1 } s && /gitVersion:/ { v = $2; sub(/^v/, "", v); split(v, a, "."); print "server\t" a[1] "." a[2]; exit }' "$TEMPDIR/versions/kubernetes.txt" 2> /dev/null
+    LC_ALL=C awk '/^openshiftVersion:/ { split($2, a, "."); print "ocp\t" a[1] "." a[2]; exit }' "$TEMPDIR/versions/kubernetes.txt" 2> /dev/null
+    grep -ho '"kubeletVersion": *"v[0-9.]*' "$TEMPDIR/kubernetes/clusterwide/json/nodes.json" 2> /dev/null | LC_ALL=C awk -F '"' '{ v = $4; sub(/^v/, "", v); split(v, a, "."); print "node\t" a[1] "." a[2] }'
+}
+# Viya namespace when section 7 didn't run (no $deploy): the one saved, else the only collected namespace with a
+# sas-deployment-metadata ConfigMap (saved in $ucRoot/deployed/ns). Sets ucNsCandidates to the number of those namespaces.
+function ucViyaNamespace {
+    local f ns cand=()
+    ns=$(cat "$ucRoot/deployed/ns" 2> /dev/null)
+    if [[ -z "$ns" ]]; then
+        for f in "$TEMPDIR"/kubernetes/*/json/configmaps.json; do
+            [[ -f "$f" ]] && grep -q '"name": "sas-deployment-metadata' "$f" 2> /dev/null && { f="${f%/json/configmaps.json}"; cand+=("${f##*/}"); }
+        done
+        ucNsCandidates=${#cand[@]}
+        [[ ${#cand[@]} -eq 1 ]] && { ns="${cand[0]}"; printf '%s\n' "$ns" > "$ucRoot/deployed/ns"; }
+    fi
+    printf '%s\n' "$ns"
+}
+# Release of the cluster from the collected data of a namespace ($1), when section 7 didn't run (no $deploy):
+# "<release id>\037<ConfigMap>", the sas-deployment-metadata ConfigMap used by most workloads (else the last by name)
+function ucClusterRelease {
+    local f files=()
+    for f in configmaps deployments statefulsets cronjobs daemonsets; do files+=("$TEMPDIR/kubernetes/$1/json/$f.json"); done
+    ucObjects "$ucRoot/cluster-release" "${files[@]}"
+    LC_ALL=C awk -F '\t' "$ucAwkRel"'
+        $1 == "REF" && $3 ~ /^sas-deployment-metadata/ && !(($2, $3) in s) { s[$2, $3] = 1; c[$3]++ }
+        $1 == "META" { k = toupper($3); sub(/^SAS_CADENCE_/, "", k); v[$2, k] = $4; cms[$2] = 1 }
+        END {
+            for (n in c) if (c[n] > max || (c[n] == max && n > best)) { max = c[n]; best = n }
+            if (best == "") for (n in cms) if (n > best) best = n
+            if (best != "") printf "%s\037%s\n", relid(v[best, "NAME"], v[best, "VERSION"]), best
+        }' "$ucRoot/cluster-release"
+}
+# Section 8: requirements of the release deployed and of the release in $deploy
+function releaseReport {
+    local dir="$ucRoot/deployed" aId aSrc cId cCm rId f ns img v cm args usedList=() siteFiles=() pyFiles=() patchFiles=() deploy=1
+    n8=0
+    ucRulesFile
+    mkdir -p "$dir"
+    : > "$dir/ingress-versions"; : > "$dir/k8s-data"; : > "$dir/targets.tsv"; : > "$dir/pyfiles"; rm -f "$dir/kustomize-version"
+    IFS=$'\037' read -r aId aSrc cId cCm <<< "$(ucReleaseIds)"
+    # Without $deploy (no section 7): the release and the objects of the Viya namespace collected
+    if [[ "$DEPLOYPATH" == 'unavailable' || -z "$DEPLOYPATH" ]]; then
+        deploy=''
+        ns=$(ucViyaNamespace)
+        if [[ -n "$ns" ]]; then
+            IFS=$'\037' read -r cId cCm <<< "$(ucClusterRelease "$ns")"
+            cp "$ucRoot/cluster-release" "$dir/cluster"
+        fi
+    fi
+    rId="${aId:-$cId}"
+    echo; echo "8. Release requirements"
+    echo "   Rules up to: $(LC_ALL=C awk -F '\t' "$ucAwkRel"'$1 == "rel" { l = $2 } END { print relname(l) }' "$ucRoot/rules.tsv")"
+    echo "   Release in the cluster: $( [[ -n "$cId" ]] && LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$cId" || echo 'unknown')$( [[ -n "$cCm" ]] && echo " (ConfigMap $cCm)")"
+    [[ -n "$deploy" ]] && echo "   Release in \$deploy:    $( [[ -n "$aId" ]] && LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$aId" || echo 'unknown')$( [[ -n "$aSrc" ]] && echo " ($aSrc)")"
+    [[ -n "$aId$cId" ]] || return
+    if [[ -n "$aId" && -n "$cId" && "$aId" != "$cId" ]]; then
+        echo "   - The cluster and \$deploy have different releases: an update not applied or not finished?"; n8=$((n8 + 1))
+    fi
+
+    # Kubernetes: server and nodes, against the release of the cluster and of $deploy
+    echo; echo "   Kubernetes"
+    ucK8sData | tee "$dir/k8s-data" | LC_ALL=C awk -F '\t' -v c="$cId" -v a="$aId" "$ucAwkRel"'
+        FILENAME == ARGV[1] { if ($1 == "k8s") k8s[$2] = $3; else if ($1 == "ocp") ocp[$2] = $3; next }
+        $1 == "server" { server = $2 } $1 == "node" { nodes[$2]++; if (!($2 in seen)) { seen[$2] = 1; no[++nn] = $2 } }
+        $1 == "ocp" { ov = $2 }
+        function check(id, what,   ok, i, s, bad) {
+            if (id == "") return
+            # Red Hat OpenShift: SAS supports OpenShift versions
+            if (ov != "") {
+                if (!(id in ocp)) print "     No OpenShift requirement known for " relname(id) " (" what ")"
+                else if (index(" " ocp[id] " ", " " ov " ")) print "     OK: " relname(id) " (" what ") supports OpenShift " ocp[id]
+                else print "     - OpenShift " ov ": not supported by " relname(id) " (" what "), which supports " ocp[id]
+                return
+            }
+            if (!(id in k8s)) { print "     No Kubernetes requirement known for " relname(id) " (" what ")"; return }
+            split(k8s[id], s, " "); delete ok; for (i in s) ok[s[i]] = 1
+            bad = ""; if (server != "" && !(server in ok)) bad = server
+            for (i = 1; i <= nn; i++) if (!(no[i] in ok) && no[i] != server) bad = bad (bad == "" ? "" : ", ") no[i]
+            if (bad == "") print "     OK: " relname(id) " (" what ") supports Kubernetes " k8s[id]
+            else print "     - Kubernetes " bad ": not supported by " relname(id) " (" what "), which supports " k8s[id]
+        }
+        END {
+            t = ""; for (i = 1; i <= nn; i++) t = t (t == "" ? "" : ", ") no[i] " (" nodes[no[i]] " node(s))"
+            print "     Cluster: " (ov != "" ? "OpenShift " ov ", " : "") "Kubernetes " (server != "" ? server : "unknown") " (server)" (t != "" ? ", nodes: " t : "")
+            if (server == "" && nn == 0) exit
+            check(c, "in the cluster"); if (a != c) check(a, "in $deploy")
+        }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
+    n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+
+    # Kustomize on this machine (manual deployments run kustomize build here)
+    if [[ -n "$deploy" && -s "$TEMPDIR/versions/kustomize.txt" && -n "$rId" ]]; then
+        echo; echo "   Kustomize (on the machine where get-k8s-info ran)"
+        v=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' "$TEMPDIR/versions/kustomize.txt" | head -1)
+        printf '%s\n' "$v" > "$dir/kustomize-version"
+        LC_ALL=C awk -F '\t' -v id="$rId" -v v="$v" "$ucAwkRel"'$1 == "kust" && $2 == id { want = $3 }
+            END {
+                if (want == "") { print "     Kustomize " v ". No requirement known for " relname(id) "."; exit }
+                n = split(want, w, " "); for (i = 1; i <= n; i++) if (w[i] == v) ok = 1
+                if (ok) print "     OK: Kustomize " v " (" relname(id) ": " want ")"
+                else {
+                    print "     - Kustomize " v "; " relname(id) " requires Kustomize " want (n > 1 ? " (the last one is recommended)" : "") "."
+                    print "       Applies to manual deployments (kustomize build on this machine). The SAS Deployment Operator and"
+                    print "       sas-orchestration use the Kustomize version delivered with the release."
+                }
+            }' "$ucRoot/rules.tsv" | tee "$dir/s8"
+        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+    fi
+
+    # Ingress controllers (the release in the cluster, or in $deploy when unknown)
+    for f in "$TEMPDIR"/versions/*_ingress-controller-version.txt "$TEMPDIR"/versions/*_contour-version.txt; do
+        [[ -s "$f" ]] || continue
+        ns="${f##*/}"; ns="${ns%_ingress-controller-version.txt}"; ns="${ns%_contour-version.txt}"
+        if [[ "$f" == *_contour-version.txt ]]; then
+            img=$(tr ' ' '\n' < "$f" | grep -m1 '/contour:'); [[ -n "$img" ]] || img=$(awk '{ print $1 }' "$f")
+        else
+            img=$(awk '{ print $1 }' "$f")
+        fi
+        v="${img##*:}"; v="${v%%@*}"; [[ "$img" == *@* ]] && { v="${img%%@*}"; v="${v##*:}"; }
+        printf '%s\t%s\t%s\n' "$( [[ "$f" == *_contour-version.txt ]] && echo contour || echo nginx)" "$v" "$ns" >> "$dir/ingress-versions"
+        cm=''; args=''
+        if [[ "$f" == *_ingress-controller-version.txt && -s "$TEMPDIR/kubernetes/$ns/json/deployments.json" ]]; then
+            # The controller ConfigMap (--configmap argument), and the settings SAS requires
+            cm=$(ucKubectlParseArgs '{{if .spec}}{{if .spec.template}}{{range .spec.template.spec.containers}}{{range .args}}{{.}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}' -f "$TEMPDIR/kubernetes/$ns/json/deployments.json" 2>> $logfile | \
+                grep -m1 -oE -- '--configmap=[^ ]+' | sed 's|.*/||')
+            [[ -n "$cm" && "$cm" =~ ^[a-z0-9.-]+$ ]] || cm='ingress-nginx-controller'
+            args=$(ucKubectlParseArgs "{{if eq .kind \"ConfigMap\"}}{{if eq .metadata.name \"$cm\"}}{{if .data}}{{range \$k, \$v := .data}}{{if or (eq \$k \"annotations-risk-level\") (eq \$k \"allow-snippet-annotations\") (eq \$k \"strict-validate-path-type\")}}{{\$k}}={{\$v}}{{\"\\n\"}}{{else if eq \$k \"annotation-value-word-blocklist\"}}{{\$k}}=set{{\"\\n\"}}{{end}}{{end}}{{end}}found=1{{\"\\n\"}}{{end}}{{end}}" \
+                -f "$TEMPDIR/kubernetes/$ns/json/configmaps.json" 2>> $logfile | tr '\n' ' ')
+        fi
+        echo; echo "   $( [[ "$f" == *_contour-version.txt ]] && echo 'Contour' || echo 'ingress-nginx') controller (namespace $ns): $img"
+        LC_ALL=C awk -F '\t' -v ids="$cId $aId" -v v="$v" -v contour="$( [[ "$f" == *_contour-version.txt ]] && echo 1)" -v cm="$cm" -v cfg="$args" "$ucAwkRel"'
+            BEGIN { nid = split(ids, id, " "); if (nid == 2 && id[1] == id[2]) nid = 1 }
+            {
+                for (j = 1; j <= nid; j++) {
+                    r = vnum(substr(id[j], 3))
+                    if ($1 == "nginxmin" && vnum($2) <= r && semver($3) > semver(nmin[j])) { nmin[j] = $3; nfrom[j] = $2 }
+                    if ($1 == "contourmin" && vnum($2) <= r && semver($3) > semver(cmin[j])) { cmin[j] = $3; cfrom[j] = $2 }
+                    if ($1 == "nginxbad" && vnum($2) <= r && r <= vnum($3) && semver($4) == semver(v)) bad[j] = $4
+                    if ($1 == "nginxretired" && vnum($2) <= r) retired = 1
+                }
+            }
+            END {
+                if (v !~ /^v?[0-9]+\.[0-9]+/) { print "     Version unknown (image tag " v ")"; exit }
+                for (j = 1; j <= nid; j++) {
+                    where = relname(id[j]) (nid == 2 ? (j == 1 ? ", in the cluster," : ", in $deploy,") : "")
+                    if (contour) {
+                        if (cmin[j] != "" && semver(v) < semver(cmin[j])) print "     - Contour " v ": " where " requires Contour " cmin[j] " or later (since " cfrom[j] ")"
+                        else print "     OK: Contour " v " (" where (cmin[j] != "" ? " requires " cmin[j] " or later" : " no minimum known") ")"
+                        continue
+                    }
+                    if (nmin[j] != "" && semver(v) < semver(nmin[j])) print "     - ingress-nginx " v ": " where " requires ingress-nginx " nmin[j] " or later (since " nfrom[j] ")"
+                    else if (bad[j] != "") print "     - ingress-nginx " v " isn\047t supported by " where
+                    else print "     OK: ingress-nginx " v " (" where (nmin[j] != "" ? " requires " nmin[j] " or later" : " no minimum known") ")"
+                }
+                if (contour) exit
+                if (retired) print "     - ingress-nginx was retired by the Kubernetes community in March 2026: SAS supports replacing it with Contour"
+                n = split(cfg, c, " "); for (i = 1; i <= n; i++) { split(c[i], kv, "="); s[kv[1]] = kv[2] }
+                if (!("found" in s)) { print "     ConfigMap " cm " not found in the collected data: settings not checked"; exit }
+                if (semver(v) >= semver("1.12.0") && s["annotations-risk-level"] != "Critical")
+                    print "     - ConfigMap " cm ": annotations-risk-level must be Critical with ingress-nginx 1.12 and later (Deployment Guide: Required ingress-nginx Controller Configuration)"
+                if (s["allow-snippet-annotations"] != "true")
+                    print "     - ConfigMap " cm ": allow-snippet-annotations must be \"true\": the SAS Viya platform requires custom snippets"
+                if (!("annotation-value-word-blocklist" in s))
+                    print "     ConfigMap " cm ": annotation-value-word-blocklist isn\047t set (recommended mitigation for CVE-2021-25742, Deployment Guide: ingress-nginx Controller Vulnerability Mitigation)"
+                if (s["strict-validate-path-type"] == "false")
+                    print "     ConfigMap " cm ": strict-validate-path-type is false, no longer required by the SAS Viya platform (it can be reverted)"
+            }' "$ucRoot/rules.tsv" | tee "$dir/s8"
+        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+    done
+
+    [[ -n "$rId" ]] || return
+    if [[ -n "$deploy" ]]; then
+        while IFS= read -r f; do [[ -n "$f" ]] && usedList+=("$f"); done < "$ucRoot/used-files"
+        while IFS=$'\t' read -r v f; do [[ "$v" == 'f' && "$f" == site-config/* ]] && siteFiles+=("$f"); done < "$ucRoot/deploy-files"
+
+        # Configuration files copied from examples that the release replaced
+        echo; echo "   Configuration files from older releases"
+        printf '%s\n' "${siteFiles[@]}" | LC_ALL=C awk -F '\t' -v id="$rId" -v usedFile="$ucRoot/used-files" "$ucAwkRel"'
+            BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
+            FILENAME == ARGV[1] {
+                if ($1 != "exgone" || vnum($2) > vnum(substr(id, 3))) next
+                p = $3; sub(/^sas-bases\/examples\//, "", p); split(p, a, "/"); b = p; sub(/^.*\//, "", b)
+                r++; rb[r] = b; rc[r] = a[1]; rv[r] = $2; rp[r] = $3; rn[r] = $4; next
+            }
+            {
+                b = $0; sub(/^.*\//, "", b)
+                for (i = 1; i <= r; i++) if (rb[i] == b && index($0, rc[i])) {
+                    if ($0 in used) u[++nu] = "     - " $0 ": like " rp[i] ", replaced in " rv[i] (rn[i] != "" ? " by " rn[i] : "")
+                    break
+                }
+            }
+            END {
+                for (i = 1; i <= nu; i++) print u[i]
+                if (!nu) print "     OK: none found"
+            }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
+        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+
+        # Patches and workloads targeting workloads removed or merged by the release
+        echo; echo "   Patches for workloads that no longer exist"
+        for f in "${usedList[@]}"; do [[ "$f" != sas-bases/* && ( "$f" == *.yaml || "$f" == *.yml ) ]] && patchFiles+=("$f"); done
+        ucPatchTargets "${patchFiles[@]}" | tee "$dir/targets.tsv" | LC_ALL=C awk -F '\t' -v id="$rId" "$ucAwkRel"'
+            FILENAME == ARGV[1] { if ($1 == "pod" && vnum($2) <= vnum(substr(id, 3))) { r++; rv[r] = $2; rk[r] = $3; rn[r] = $4; rr[r] = $5 } next }
+            {
+                for (i = 1; i <= r; i++) {
+                    if (rk[i] != "*" && $2 != "" && rk[i] != $2) continue
+                    if (rn[i] ~ /\*$/ ? index($3, substr(rn[i], 1, length(rn[i]) - 1)) == 1 : $3 == rn[i]) {
+                        print "     - " $1 ": " ($2 != "" ? $2 " " : "") $3 ", removed in " rv[i] (rr[i] != "-" ? " (now " rr[i] ")" : ""); f = 1; break
+                    }
+                }
+            }
+            END { if (!f) print "     OK: none found" }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
+        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+    fi
+
+    # Workloads in the cluster that the release removed
+    if [[ -n "$cId" && -s "$dir/cluster" ]]; then
+        echo; echo "   Removed workloads still in the cluster"
+        LC_ALL=C awk -F '\t' -v id="$cId" "$ucAwkRel"'
+            FILENAME == ARGV[1] { if ($1 == "pod" && vnum($2) <= vnum(substr(id, 3))) { r++; rv[r] = $2; rk[r] = $3; rn[r] = $4; rr[r] = $5 } next }
+            $1 == "OBJ" && $2 ~ /^(Deployment|StatefulSet|DaemonSet|CronJob)$/ {
+                for (i = 1; i <= r; i++) {
+                    if (rk[i] != "*" && rk[i] != $2) continue
+                    if (rn[i] ~ /\*$/ ? index($4, substr(rn[i], 1, length(rn[i]) - 1)) == 1 : $4 == rn[i]) {
+                        print "     - " $2 " " $4 ": removed in " rv[i] (rr[i] != "-" ? " (now " rr[i] ")" : "") ", but still in the cluster (not pruned by the update?)"; f = 1; break
+                    }
+                }
+            }
+            END { if (!f) print "     OK: none found" }' "$ucRoot/rules.tsv" "$dir/cluster" | tee "$dir/s8"
+        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+    fi
+
+    # SAS Configurator for Open Source: its settings, compared with the examples of the releases in the upgrade checks
+    [[ -n "$deploy" ]] || return
+    for f in "${usedList[@]}"; do [[ "$f" == *.y*ml ]] && grep -q 'sas-pyconfig-parameters' "$DEPLOYPATH/$f" 2> /dev/null && pyFiles+=("$f"); done
+    printf '%s\n' "${pyFiles[@]}" > "$dir/pyfiles"
+    : > "$dir/py-mine"
+    for f in "${pyFiles[@]}"; do ucPyconfigSettings "$DEPLOYPATH/$f" | sed "s|^|$f\t|" >> "$dir/py-mine"; done
+}
+# --- Upgrade checks report ---------------------------------------------------------------------------------------------
+# reports/upgrade-checks.txt: the update path from the release in the cluster to the release in $deploy (an update in
+# progress) or to the latest release known by the rules, and for every release on the way (also the ones an update
+# skips) what applies to this deployment and what to read. Uses the data of the assets validation report (sections 7, 8).
+function upgradeChecksReport {
+    local report="$TEMPDIR/reports/upgrade-checks.txt" dir="$ucRoot/deployed" aId aSrc cId cCm f field ref kdir ns
+    ucInit
+    mkdir -p "$dir"
+    ucRulesFile
+    echo "  - Generating the upgrade checks report" | tee -a $logfile
+    IFS=$'\037' read -r aId aSrc cId cCm <<< "$(ucReleaseIds)"
+    # Without $deploy (no section 7): the release of the only Viya namespace collected
+    ucNsCandidates=0
+    if [[ -z "$cId" ]]; then
+        ns=$(ucViyaNamespace)
+        [[ -n "$ns" ]] && IFS=$'\037' read -r cId cCm <<< "$(ucClusterRelease "$ns")"
+        [[ -s "$dir/ns" ]] || ucNsCandidates=$(ucViyaNamespace > /dev/null; echo "$ucNsCandidates")
+    fi
+    [[ -s "$dir/k8s-data" ]] || ucK8sData > "$dir/k8s-data"
+    # Support level, updates and reconcile of the release in the cluster
+    : > "$dir/support"
+    if [[ -n "${cId:-$aId}" ]]; then
+        { [[ -s "$dir/ns" ]] && ucSasDeploymentStatus "$(cat "$dir/ns")"; } | \
+            ucSupportStatus "${cId:-$aId}" "${ucToday:-$(date -u +%Y-%m-%d)}" "$(awk -F '\t' '$1 != "ocp" { print $2 }' "$dir/k8s-data" 2> /dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')" \
+                "$(awk -F '\t' '$1 == "ocp" { print $2 }' "$dir/k8s-data" 2> /dev/null)" > "$dir/support"
+    fi
+    # sas-bases directories referenced by the kustomization files, and the site-config files (used or not)
+    : > "$dir/up-refs"; : > "$dir/up-site"
+    if [[ -f "$ucRoot/deploy-files" ]]; then
+        while IFS=$'\t' read -r field f; do
+            [[ "$f" =~ (^|/)(kustomization\.ya?ml|Kustomization)$ && "$f" != sas-bases/* ]] || continue
+            kdir=$(dirname "$f")
+            kustomizationReferences "$DEPLOYPATH/$f" 2>> $logfile | while IFS=$'\t' read -r field ref; do
+                ref=$(ucNormPath "$kdir/$ref"); [[ "$ref" == sas-bases/* ]] && printf '%s\t%s\n' "$f" "${ref%/}"
+            done >> "$dir/up-refs"
+        done < "$ucRoot/deploy-files"
+        LC_ALL=C awk -F '\t' -v usedFile="$ucRoot/used-files" 'BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
+            $1 == "f" && $2 ~ /^site-config\// { print $2 "\t" (($2 in used) ? 1 : 0) }' "$ucRoot/deploy-files" > "$dir/up-site"
+    fi
+    {
+        echo "get-k8s-info upgrade checks"
+        echo "Generated by $version on $(date '+%Y-%m-%d %H:%M:%S %Z')"
+        echo
+        echo "The update path from the release in the cluster, and for each release on the way (also the releases an"
+        echo "update skips: their changes still apply) what affects this deployment and what to read in the documentation"
+        echo "(What's New critical changes and Deployment Notes). SAS supports updating a Stable release at most"
+        echo "$(LC_ALL=C awk -F '\t' '$1 == "path" && $2 == "stable" { print $3 }' "$ucRoot/rules.tsv") releases ahead, and each Long-Term Support release in order (Versions in Standard Support and"
+        echo "Update Paths). This is a first check from the data collected, not a replacement for the documentation."
+        LC_ALL=C awk -F '\t' -v c="$cId" -v a="$aId" -v asrc="$aSrc" -v ccm="$cCm" -v dir="$dir" -v nodeploy="$( [[ "$DEPLOYPATH" == 'unavailable' || -z "$DEPLOYPATH" ]] && echo 1)" -v several="$ucNsCandidates" "$ucAwkRel"'
+            function rd(f, arr,   l, n) { n = 0; while ((getline l < f) > 0) arr[++n] = l; close(f); return n }
+            function hasv(v,   i) { for (i = 1; i <= nv; i++) if (vs[i] == v) return 1; return 0 }
+            # The release of the range a rule of version v falls in (the first one at or after v)
+            function bucket(v,   i) { for (i = 1; i <= nv; i++) if (vnum(vs[i]) >= vnum(v)) return vs[i]; return "" }
+            function add(v, line) { out[v] = out[v] line "\n" }
+            function addf(v, line) { add(v, line); fnd++ }
+            # SAS Configurator for Open Source example: value of a setting in the release of order sq (NONE: not in it)
+            function exval(sq, k,   r) { for (r = 1; r <= npc; r++) if (pck[r] == k && inranges(sq, pcr[r])) return pcv[r]; return NONE }
+            function have_ex(sq,   r) { for (r = 1; r <= npc; r++) if (inranges(sq, pcr[r])) return 1; return 0 }
+            # Words of a list (packages) that are not in another list, in order
+            function only(s, t,   n, a, i, w, r) { n = split(t, a, /[ "]+/); for (i = 1; i <= n; i++) w[a[i]] = 1
+                n = split(s, a, /[ "]+/); r = ""; for (i = 1; i <= n; i++) if (a[i] != "" && !(a[i] in w)) r = r " " a[i]; return r }
+            # Credentials in URLs (proxies, package indexes)
+            function redact(s) { gsub(/\/\/[^\/@ ]+@/, "//{{ sensitive data removed }}@", s); return s }
+            BEGIN { NONE = "\001" }
+            {
+                if ($1 == "rel") { seq[$2] = $3; byseq[$3] = $2; if (substr($2, 1, 1) == "S") sl[++ns] = $2; else ll[++nl] = $2; if ($3 > maxseq) maxseq = $3 }
+                else if ($1 == "k8s") k8s[$2] = $3
+                else if ($1 == "ocp") ocp[$2] = $3
+                else if ($1 == "kust") kust[$2] = $3
+                else if ($1 == "path") maxstep[$2] = $3
+                else { rule[++nr] = $0 }
+            }
+            END {
+                print ""; print "Release in the cluster: " (c != "" ? relname(c) " (ConfigMap " ccm ")" : "unknown")
+                print "Release in $deploy:     " (a != "" ? relname(a) " (" asrc ")" : (nodeploy ? "not available" : "unknown"))
+                if (c == "" && several > 1) print "Several Viya namespaces were collected: the release of the cluster can\047t be chosen without $deploy."
+                print "Rules known up to:      " relname(byseq[maxseq])
+                while ((getline l < (dir "/support")) > 0) { split(l, x, "\t"); printf "%-24s%s\n", (x[1] != "" ? x[1] ":" : ""), x[2] }
+                cur = (c != "" ? c : a)
+                if (cur == "" || !(cur in seq)) { print ""; print "Skipped: the release " (cur != "" ? relname(cur) " isn\047t in the rules of this get-k8s-info version" : "couldn\047t be determined") "."; exit }
+                cad = substr(cur, 1, 1)
+                # Target: the release in $deploy when newer (update in progress), else the latest release of the cadence
+                if (a != "" && c != "" && (a in seq) && seq[a] > seq[cur]) { tgt = a; inprog = 1 }
+                else if (cad == "S") tgt = sl[ns]; else tgt = ll[nl]
+                print ""
+                if (a != "" && c != "" && (a in seq) && seq[a] < seq[c]) print "Note: $deploy has an older release than the cluster: is it the $deploy used for this deployment?"
+                if (tgt == cur) { print "The cluster runs the latest release known by these rules (" relname(cur) "): no update checks."; exit }
+                print (inprog ? "Update in progress (or not applied): " : "Update to the latest release known: ") relname(cur) " -> " relname(tgt)
+                # Update path: steps of at most maxstep releases in the cadence (LTS: each release)
+                if (substr(tgt, 1, 1) == cad) {
+                    n = 0; if (cad == "S") for (i = 1; i <= ns; i++) list[++n] = sl[i]; else for (i = 1; i <= nl; i++) list[++n] = ll[i]
+                    for (i = 1; i <= n; i++) { if (list[i] == cur) ic = i; if (list[i] == tgt) it = i }
+                    step = (cad == "S" ? maxstep["stable"] : maxstep["lts"]) + 0; if (step < 1) step = 1
+                    path = relname(cur); nh = 0
+                    for (i = ic; i < it; ) { i = (i + step < it ? i + step : it); hop[++nh] = list[i]; path = path " -> " substr(list[i], 3) }
+                    print "Supported update path: " path
+                    if (inprog && it - ic > step) { print "- The update from " relname(cur) " to " relname(tgt) " isn\047t a supported path: update to each release of the path in order"; fnd++ }
+                } else {
+                    nh = 1; hop[1] = tgt
+                    print "Switching cadence: check the supported paths in Versions in Standard Support and Update Paths."
+                }
+                # Releases (versions) on the way, in order
+                for (i = 1; i <= maxseq; i++) { v = substr(byseq[i], 3); if (vnum(v) > vnum(substr(cur, 3)) && vnum(v) <= vnum(substr(tgt, 3)) && !hasv(v)) vs[++nv] = v }
+                for (i = 1; i <= nh; i++) ishop[substr(hop[i], 3)] = hop[i]
+                # Data of this deployment
+                nk = rd(dir "/k8s-data", kd); delete minors; mlist = ""
+                ov = ""
+                for (i = 1; i <= nk; i++) { split(kd[i], x, "\t"); if (x[1] == "ocp") { ov = x[2]; continue } if (!(x[2] in minors)) { minors[x[2]] = 1; mlist = mlist (mlist == "" ? "" : ", ") x[2] } }
+                nkv = rd(dir "/kustomize-version", kvv); kv = (nkv ? kvv[1] : "")
+                ni = rd(dir "/ingress-versions", ing)
+                nrf = rd(dir "/up-refs", refs); nsf = rd(dir "/up-site", site); ntg = rd(dir "/targets.tsv", tgs); npy = rd(dir "/pyfiles", pyf)
+                nobj = rd(dir "/cluster", objl)
+                # Kubernetes, Kustomize and ingress at each update step
+                for (h = 1; h <= nh; h++) {
+                    id = hop[h]; v = substr(id, 3)
+                    # Red Hat OpenShift: SAS supports OpenShift versions
+                    if (ov != "") {
+                        if (!(id in ocp)) add(v, "     No OpenShift requirement known for " relname(id))
+                        else if (!index(" " ocp[id] " ", " " ov " ")) addf(v, "     - OpenShift " ov " in the cluster isn\047t supported by " relname(id) " (" ocp[id] "): upgrade OpenShift first")
+                        else add(v, "     OK: OpenShift " ov " (supported: " ocp[id] ")")
+                    }
+                    else if (!(id in k8s)) add(v, "     No Kubernetes requirement known for " relname(id))
+                    else {
+                        split(k8s[id], s, " "); delete ok; for (i in s) ok[s[i]] = 1; bad = ""
+                        nm = split(mlist, ml, ", "); for (m = 1; m <= nm; m++) if (!(ml[m] in ok)) bad = bad (bad == "" ? "" : ", ") ml[m]
+                        if (mlist == "") add(v, "     Kubernetes supported: " k8s[id] " (the cluster version is unknown)")
+                        else if (bad != "") addf(v, "     - Kubernetes " bad " in the cluster isn\047t supported by " relname(id) " (" k8s[id] "): upgrade Kubernetes first")
+                        else add(v, "     OK: Kubernetes " mlist " (supported: " k8s[id] ")")
+                    }
+                    if (id in kust) { kreq = kust[id]; gsub(/ /, " or ", kreq)
+                        if (kv != "" && index(" " kust[id] " ", " " kv " ") == 0) addf(v, "     - Kustomize " kreq " required (manual deployments); Kustomize " kv " on the machine where get-k8s-info ran")
+                        else add(v, "     Kustomize " kreq " (manual deployments)" (kv != "" ? ": OK, Kustomize " kv " on this machine" : ""))
+                    }
+                    for (i = 1; i <= ni; i++) {
+                        split(ing[i], x, "\t"); mn = ""
+                        for (r = 1; r <= nr; r++) { split(rule[r], q, "\t")
+                            if (x[1] == "nginx" && q[1] == "nginxmin" && vnum(q[2]) <= vnum(v) && semver(q[3]) > semver(mn)) mn = q[3]
+                            if (x[1] == "contour" && q[1] == "contourmin" && vnum(q[2]) <= vnum(v) && semver(q[3]) > semver(mn)) mn = q[3] }
+                        name = (x[1] == "nginx" ? "ingress-nginx" : "Contour")
+                        if (mn != "" && semver(x[2]) < semver(mn)) addf(v, "     - " name " " x[2] " (namespace " x[3] "); " relname(id) " requires " mn " or later")
+                        else if (mn != "") add(v, "     OK: " name " " x[2] " (requires " mn " or later)")
+                    }
+                }
+                # Rules of the releases on the way
+                for (r = 1; r <= nr; r++) {
+                    split(rule[r], q, "\t"); if (q[1] !~ /^(refgone|exgone|pod|nginxretired)$/) continue
+                    if (vnum(q[2]) <= vnum(substr(cur, 3)) || vnum(q[2]) > vnum(substr(tgt, 3))) continue
+                    v = bucket(q[2]); if (v == "") continue
+                    if (q[1] == "refgone") for (i = 1; i <= nrf; i++) { split(refs[i], x, "\t"); if (x[2] == q[3]) addf(v, "     - " x[1] " references " q[3] ", which this release removes (see the Deployment Notes)") }
+                    if (q[1] == "exgone") {
+                        p = q[3]; sub(/^sas-bases\/examples\//, "", p); split(p, cp, "/"); b = p; sub(/^.*\//, "", b)
+                        for (i = 1; i <= nsf; i++) { split(site[i], x, "\t"); fb = x[1]; sub(/^.*\//, "", fb)
+                            if (fb == b && index(x[1], cp[1])) {
+                                if (x[2] == 1) addf(v, "     - " x[1] ": the example it comes from (" q[3] ") is replaced" (q[4] != "" ? " by " q[4] : "") ": new configuration format")
+                                else add(v, "     " x[1] " (not used by the deployment): its example is replaced" (q[4] != "" ? " by " q[4] : ""))
+                            }
+                        }
+                    }
+                    if (q[1] == "pod") {
+                        for (i = 1; i <= ntg; i++) { split(tgs[i], x, "\t")
+                            if ((q[3] == "*" || x[2] == "" || x[2] == q[3]) && (q[4] ~ /\*$/ ? index(x[3], substr(q[4], 1, length(q[4]) - 1)) == 1 : x[3] == q[4]))
+                                addf(v, "     - " x[1] " targets " x[3] ", which this release removes" (q[5] != "-" ? " (merged into " q[5] "): patch the new workload instead" : "")) }
+                        for (i = 1; i <= nobj; i++) { split(objl[i], x, "\t")
+                            if (x[1] == "OBJ" && x[2] ~ /^(Deployment|StatefulSet|DaemonSet|CronJob)$/ && (q[3] == "*" || x[2] == q[3]) && (q[4] ~ /\*$/ ? index(x[4], substr(q[4], 1, length(q[4]) - 1)) == 1 : x[4] == q[4]))
+                                add(v, "     " x[2] " " x[4] " is removed by this release" (q[5] != "-" ? " (merged into " q[5] ")" : "") ": tuning or monitoring of it changes") }
+                    }
+                    if (q[1] == "nginxretired") for (i = 1; i <= ni; i++) { split(ing[i], x, "\t"); if (x[1] == "nginx") add(v, "     ingress-nginx is retired by the Kubernetes community: SAS supports replacing it with Contour") }
+                }
+                # SAS Configurator for Open Source: settings of the example that change on the way, with the value of this deployment
+                # (the global.*enabled switches are set by every deployment that uses it: not compared)
+                if (npy) for (r = 1; r <= nr; r++) { split(rule[r], q, "\t"); if (q[1] == "pycfg") { npc++; pck[npc] = q[2]; pcr[npc] = q[3]; pcv[npc] = q[4]; if (!(q[2] in pks)) { pks[q[2]] = 1; pko[++npk] = q[2] } } }
+                nmy = rd(dir "/py-mine", myl); for (i = 1; i <= nmy; i++) { split(myl[i], x, "\t"); mine[x[2]] = x[3] }
+                if (npy) for (i = 1; i <= nv; i++) {
+                    id = ((("S:" vs[i]) in seq) ? "S:" vs[i] : "L:" vs[i]); prev = ""
+                    if (!have_ex(seq[id])) continue
+                    for (j = seq[id] - 1; j >= 1 && prev == ""; j--) if (have_ex(j)) prev = j
+                    if (prev == "") continue
+                    lines = ""
+                    for (r = 1; r <= npk; r++) {
+                        k = pko[r]; if (k ~ /^global\..*enabled$/) continue
+                        o = exval(prev, k); n = exval(seq[id], k); if (o == n) continue
+                        my = ((k in mine) ? "this deployment: " redact(mine[k]) : "not set in this deployment")
+                        if (n == NONE) lines = lines "         " k ": removed from the example (" my ")\n"
+                        else if (o == NONE) lines = lines "         " k ": new in the example: " redact(n) " (" my ")\n"
+                        else if (k ~ /(pip_install_packages|pip_r_packages|^default_r\.packages)$/) {
+                            ad = only(n, o); rm = only(o, n); miss = ((k in mine) ? only(ad, mine[k]) : "")
+                            if (ad == "" && rm == "") continue
+                            lines = lines "         " k ":" (ad != "" ? " the example adds" ad ";" : "") (rm != "" ? " the example removes" rm ";" : "") \
+                                ((k in mine) ? (miss != "" ? " not in this deployment:" miss : " this deployment has them") : " not set in this deployment") "\n"
+                        } else lines = lines "         " k ": example " redact(o) " -> " redact(n) " (" my ")\n"
+                    }
+                    if (lines != "") add(vs[i], "     The SAS Configurator for Open Source example (change-configuration.yaml) changes:\n" substr(lines, 1, length(lines) - 1))
+                }
+                # Notes to read
+                for (r = 1; r <= nr; r++) { split(rule[r], q, "\t"); if (q[1] == "note" && hasv(q[2])) note[q[2], q[3]] = note[q[2], q[3]] "       " q[4] "\n" }
+                for (i = 1; i <= nv; i++) {
+                    v = vs[i]; print ""
+                    print "Release " v ((v in ishop) ? " (update step: " relname(ishop[v]) ")" : " (changes included in the next update step)")
+                    if (out[v] != "") { print "   This deployment:"; printf "%s", out[v] }
+                    if ((v, "C") in note) { print "   Critical changes (What\047s New):"; printf "%s", note[v, "C"] }
+                    if ((v, "B") in note) { print "   Before deployment commands (Deployment Notes):"; printf "%s", note[v, "B"] }
+                    if ((v, "A") in note) { print "   After deployment commands (Deployment Notes):"; printf "%s", note[v, "A"] }
+                    if (out[v] == "" && !((v, "C") in note) && !((v, "B") in note) && !((v, "A") in note)) print "   Nothing known for this release"
+                }
+                print ""; print "Total: " (fnd + 0) " finding(s)"
+            }' "$ucRoot/rules.tsv"
+    } > "$report" 2>> $logfile
+}
+# Findings "<file><TAB><finding>" (stdin, grouped by file) as report entries
+function ucReportByFile {
+    local f finding prev='' lines=()
+    while IFS=$'\t' read -r f finding || [[ ${#lines[@]} -gt 0 ]]; do
+        if [[ "$f" != "$prev" && ${#lines[@]} -gt 0 ]]; then
+            { echo "   $prev"; printf '     - %s\n' "${lines[@]}"; } | ucReportEntry "$prev"
+            lines=()
+        fi
+        [[ -n "$f" ]] || break
+        prev="$f"; lines+=("$finding")
+    done
+}
+# Compare the files of userContent of an object ($1) with another object ($2) or with $deploy ($2 empty)
+function ucCompare {
+    local objDir="$1" otherDir="$2" f name onlyHere=() onlyThere=() different=() keyCount
+    declare -A here there
+    keyCount=$(wc -l < "$objDir/keys")
+    for (( f = 1; f <= keyCount; f++ )); do here[$(cat "$objDir/key/$f")]=$f; done
+    if [[ -n "$otherDir" ]]; then
+        keyCount=$(wc -l < "$otherDir/keys")
+        for (( f = 1; f <= keyCount; f++ )); do there[$(cat "$otherDir/key/$f")]=$f; done
+    else
+        while IFS=$'\t' read -r f name; do [[ -n "$name" ]] && there[$name]=0; done < "$ucRoot/deploy-files"
+        # SASDeployment files don't include themselves
+        for f in "$ucRoot"/asset/*/source; do [[ -f "$f" ]] && unset "there[$(cat "$f")]"; done
+    fi
+    for name in "${!here[@]}"; do
+        if [[ -z "${there[$name]+x}" ]]; then
+            # Entries for directories (e.g. sas-bases) exist in $deploy without being files
+            if [[ -z "$otherDir" && -e "$DEPLOYPATH/$name" ]]; then continue; fi
+            onlyHere+=("$name")
+        elif [[ -n "$otherDir" ]]; then
+            cmp -s "$objDir/raw/${here[$name]}" "$otherDir/raw/${there[$name]}" || different+=("$name")
+        else
+            cmp -s "$objDir/raw/${here[$name]}" "$DEPLOYPATH/$name" 2> /dev/null || different+=("$name")
+        fi
+    done
+    for name in "${!there[@]}"; do [[ -z "${here[$name]+x}" ]] && onlyThere+=("$name"); done
+    # $3 = count: only "<different> <only here> <only there>"
+    if [[ "$3" == 'count' ]]; then echo "${#different[@]} ${#onlyHere[@]} ${#onlyThere[@]}"; return; fi
+    if [[ ${#onlyHere[@]} -eq 0 && ${#onlyThere[@]} -eq 0 && ${#different[@]} -eq 0 ]]; then echo "         OK: same files, same content"; return; fi
+    if [[ ${#different[@]} -gt 0 ]]; then echo "         Different content (${#different[@]}):"; printf '%s\n' "${different[@]}" | LC_ALL=C sort | sed 's/^/           /'; fi
+    local hereLabel='Only in userContent' thereLabel='Missing from userContent'
+    if [[ -n "$otherDir" ]]; then hereLabel='Only in the cluster'; thereLabel='Only in the file'; fi
+    if [[ ${#onlyHere[@]} -gt 0 ]]; then echo "         $hereLabel (${#onlyHere[@]}):"; printf '%s\n' "${onlyHere[@]}" | LC_ALL=C sort | sed 's/^/           /'; fi
+    if [[ ${#onlyThere[@]} -gt 0 ]]; then echo "         $thereLabel (${#onlyThere[@]}):"; printf '%s\n' "${onlyThere[@]}" | LC_ALL=C sort | sed 's/^/           /'; fi
+}
+# Path of a deployment asset relative to its assets directory (rsdRel): $TEMPDIR/assets/<path> or the copies from
+# userContent. Returns 1 for other files and for paths with special characters.
+function rsdAssetPath {
+    rsdRel=''
+    case "$1" in
+        "$TEMPDIR/assets/"*) rsdRel="${1#"$TEMPDIR/assets/"}" ;;
+        "$TEMPDIR/.get-k8s-info/usercontent/"*/*/obj/*/assets/*) rsdRel="${1#"$TEMPDIR/.get-k8s-info/usercontent/"*/*/obj/*/assets/}" ;;
+        *) return 1 ;;
+    esac
+    [[ -n "$rsdRel" && ! "$rsdRel" =~ [^A-Za-z0-9._/@+=,%~:-] ]]
+}
+# Redaction of files. Deployment assets are cached by path and content: the same file is usually in $deploy, in the
+# userContent of the SASDeployment files and of their backups, and in the cluster.
 function removeSensitiveData {
-    for file in $@; do
-        echo "        - Removing sensitive data from ${file#*/*/*/}" | tee -a $logfile
+    local rsdFile rsdRel rsdCache rsdMsg crc size rest i rsdCands=() rsdSums=()
+    local -A rsdSum rsdNoCache
+    for rsdFile in "$@"; do rsdAssetPath "$rsdFile" && [[ -s "$rsdFile" ]] && rsdCands+=("$rsdFile"); done
+    if [[ ${#rsdCands[@]} -gt 0 ]]; then
+        # Not for SASDeployment files: their redaction depends on where they are (userContent isn't expanded twice)
+        while IFS= read -r rsdFile; do rsdNoCache[$rsdFile]=1; done < <(grep -lE '^[[:space:]-]*kind:[[:space:]]*SASDeployment[[:space:]]*$' "${rsdCands[@]}" 2>> $logfile)
+        while read -r crc size rest; do rsdSums+=("${crc}_${size}"); done < <(cksum "${rsdCands[@]}" 2>> $logfile)
+        if [[ ${#rsdSums[@]} -eq ${#rsdCands[@]} ]]; then
+            for (( i = 0; i < ${#rsdCands[@]}; i++ )); do rsdSum[${rsdCands[i]}]="${rsdSums[i]}"; done
+        fi
+    fi
+    for rsdFile in "$@"; do
+        rsdCache=''
+        if [[ -n "${rsdSum[$rsdFile]}" && -z "${rsdNoCache[$rsdFile]}" ]] && rsdAssetPath "$rsdFile"; then
+            # One flat directory: <cksum>#<path, with # instead of />, # isn't allowed in the paths cached
+            rsdCache="$TEMPDIR/.get-k8s-info/redacted/${rsdSum[$rsdFile]}#${rsdRel//\//#}"
+            if [[ ${#rsdRel} -gt 200 ]]; then rsdCache=''; fi
+            if [[ -n "$rsdCache" && -f "$rsdCache" ]] && cp -f "$rsdCache" "$rsdFile" 2>> $logfile; then
+                rsdMsg="        - Removing sensitive data from ${rsdFile#*/*/*/}"
+                printf '%s\n' "$rsdMsg"; printf '%s\n' "$rsdMsg" >> $logfile
+                continue
+            fi
+        fi
+        removeSensitiveDataFiles "$rsdFile"
+        # Only files redacted successfully are cached
+        if [[ "$rsdFailed" -eq 1 || ! -f "$rsdFile" ]]; then continue; fi
+        # Written under a temporary name first: background jobs share the cache
+        if [[ -n "$rsdCache" && ! -d "${rsdCache%/*}" ]]; then mkdir -p "${rsdCache%/*}" 2>> $logfile; fi
+        if [[ -n "$rsdCache" ]] && cp -f "$rsdFile" "$rsdCache.$BASHPID" 2>> $logfile; then
+            mv -f "$rsdCache.$BASHPID" "$rsdCache" 2>> $logfile
+        fi
+    done
+    if [[ -e "$TEMPDIR/.get-k8s-info/rsd.$BASHPID" ]]; then rm -f "$TEMPDIR/.get-k8s-info/rsd.$BASHPID"; fi
+}
+# --- Redaction of a file in memory ------------------------------------------------------------------------------------
+# removeSensitiveDataFiles reads each file once into rsdLines and works on it in memory; only the steps that need the
+# file itself (sed, kustomization literals, SASDeployment) get it written first (rsdFlush) and read it back (rsdLoad).
+# rsdOut is the file the redacted lines are written to (a scratch file for the steps below, the file itself at the end).
+# (read as before, not mapfile: read drops NUL bytes, mapfile ends the line at the first one)
+function rsdLoad {
+    local p
+    rsdLines=(); rsdDirty=0; rsdJoined=''
+    while IFS="" read -r p || [ -n "$p" ]; do rsdLines+=("$p"); done < "$file"
+}
+function rsdFlush {
+    if [[ $rsdDirty -eq 1 ]]; then printf '%s\n' "${rsdLines[@]}" > "$file" 2>> $logfile; rsdDirty=0; fi
+}
+# rsdJoined: all the lines, each one between new lines, to look for a line with a pattern
+function rsdJoin {
+    if [[ -z "$rsdJoined" ]]; then printf -v rsdJoined '\n%s' "${rsdLines[@]}"; rsdJoined+=$'\n'; fi
+}
+# Print lines $1 to $2 of rsdLines (as 'sed -n $1,$2p')
+function rsdRange {
+    local a="$1" b="$2"
+    if [[ $a -lt 1 || $b -lt 1 ]]; then return; fi
+    if [[ $b -lt $a ]]; then b=$a; fi
+    if [[ $a -gt ${#rsdLines[@]} ]]; then return; fi
+    printf '%s\n' "${rsdLines[@]:a-1:b-a+1}" >> "$rsdOut" 2>> $logfile
+}
+# Redact the documents of a kind ($1: Secret, SecretGenerator or PatchTransformer) of a multi-document YAML file.
+# A document starts at the '---' line before 'kind: <kind>' and ends at the next '---' line.
+function rsdPhase {
+    local kind="$1" j n starts=() ends=() eLine=() eKind=() a cnt
+    if [[ "${rsdLines[0]}" != '---' ]]; then rsdLines=('---' "${rsdLines[@]}"); fi
+    if [[ "${rsdLines[${#rsdLines[@]}-1]}" != '---' ]]; then rsdLines+=('---'); fi
+    # '---' and 'kind: <kind>' lines, then the '---' lines right before and right after the 'kind' lines
+    n=${#rsdLines[@]}
+    for (( j = 0; j < n; j++ )); do
+        if [[ "${rsdLines[j]}" == '---' ]]; then eLine+=($((j + 1))); eKind+=(0)
+        elif [[ "${rsdLines[j]}" == "kind: $kind" ]]; then eLine+=($((j + 1))); eKind+=(1); fi
+    done
+    n=${#eLine[@]}
+    for (( j = 0; j < n; j++ )); do
+        [[ ${eKind[j]} -eq 1 ]] || continue
+        if [[ $j -gt 0 && ${eKind[j-1]} -eq 0 ]]; then starts+=("${eLine[j-1]}"); fi
+        if [[ $j -lt $((n - 1)) && ${eKind[j+1]} -eq 0 ]]; then ends+=("${eLine[j+1]}"); fi
+    done
+    : > "$rsdOut"
+    rsdRange 1 $(( ${starts[0]:-0} - 1 ))
+    i=0
+    while [ $i -lt ${#starts[@]} ]
+    do
+        if [[ $i -gt 0 && ${starts[i]} -gt ${ends[i-1]} ]]; then
+            # Preserve documents located between this document and the previous one
+            printf '%s\n' "---" >> "$rsdOut" 2>> $logfile
+            if [[ $(( starts[i] - 1 )) -ge $(( ends[i-1] + 1 )) ]]; then rsdRange $(( ends[i-1] + 1 )) $(( starts[i] - 1 )); fi
+        fi
+        printf '%s\n' "---" >> "$rsdOut" 2>> $logfile
+        # Lines of the document, without the '---' lines (as 'sed -n')
+        a=$(( starts[i] + 1 )); cnt=0
+        if [[ -n "${ends[i]}" && ${ends[i]} -gt 1 ]]; then
+            cnt=$(( ends[i] - 1 - a + 1 )); if [[ $cnt -lt 1 ]]; then cnt=1; fi
+        fi
+        case "$kind" in
+        Secret)
+            isSensitive='false'
+            secretName=''
+            for p in "${rsdLines[@]:a-1:cnt}"
+            do
+                if [[ $isSensitive == 'true' ]]; then
+                    if [[ ${p::2} == '  ' && ! ${p} =~ 'SAS_LICENSE' && ${secretName} != 'sas-viya' ]]; then
+                        if [[ ${p:2:1} != ' ' ]]; then
+                            printf "%s: '%s'\n" "${p%%:*}" '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
+                        fi
+                    else
+                        isSensitive='false'
+                        if [ "${p}" != '---' ]; then printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile; fi
+                    fi
+                else
+                    if [ "${p}" != '---' ]; then printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile; fi
+                    if [[ "${p}" == '  name: '* ]]; then secretName="${p##*: }"; fi
+                    if [[ "${p}" == 'data:'* || "${p}" == 'stringData:'* ]]; then isSensitive='true'; fi
+                fi
+            done
+            ;;
+        SecretGenerator)
+            isSensitive='false'
+            isCertificate='false'
+            for p in "${rsdLines[@]:a-1:cnt}"
+            do
+                if [[ $isSensitive == 'true' ]]; then
+                    if [[ "${p}" != '- |' ]]; then
+                        if [[ "${p}" =~ '=' && $isCertificate == 'false' && ! "${p}" =~ 'SAS_LICENSE' ]]; then
+                            printf '%s=%s\n' "${p%%=*}" '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
+                            if [[ "${p}" =~ '-----BEGIN' ]]; then
+                                isCertificate='true'
+                            fi
+                        elif [[ "${p}" =~ '-----END' ]]; then
+                            isCertificate='false'
+                        elif [[ "${p:1:1}" != ' ' || "${p}" =~ 'SAS_LICENSE' ]]; then
+                            isSensitive='false'
+                            printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
+                        fi
+                    else
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
+                    fi
+                else
+                    printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
+                    if [[ "${p}" == 'literals:'* ]]; then isSensitive='true'; fi
+                fi
+            done
+            ;;
+        PatchTransformer)
+            isSensitive='false'
+            inTarget='false'
+            for p in "${rsdLines[@]:a-1:cnt}"
+            do
+                if [[ "${p}" == 'target:' ]]; then
+                    inTarget='true'
+                fi
+                if [[ $inTarget == 'true' && "${p}" == '  kind: Secret' ]]; then
+                    isSensitive='true'
+                fi
+            done
+            yamlSkip=-1
+            for p in "${rsdLines[@]:a-1:cnt}"
+            do
+                # Skip the remaining lines of a multi-line value that was removed
+                if yamlSkipValueLine "${p}"; then continue; fi
+                if [[ $isSensitive == 'true' && "${p}" =~ 'value:' ]]; then
+                    yamlRedactValue "${p}"
+                else
+                    printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
+                fi
+            done
+            ;;
+        esac
+        i=$[ $i + 1 ]
+    done
+    printf '%s\n' "---" >> "$rsdOut" 2>> $logfile
+    if [[ ${#ends[@]} -gt 0 ]]; then rsdRange $(( ends[${#ends[@]}-1] + 1 )) ${#rsdLines[@]}; fi
+    mapfile -t rsdLines < "$rsdOut"
+    rsdDirty=1; rsdJoined=''
+}
+rsdReGen=$'\n''#?[[:space:]]*secretGenerator:'
+rsdReSas=$'\n''[[:space:]-]*kind:[[:space:]]*SASDeployment[[:space:]]*'$'\n'
+rsdReAsset='.get-k8s-info.tmp..{10}/assets/'
+# Keys that hold the name of a Kubernetes Secret or a setting, not a secret (upper case, '_' for other separators)
+rsdNameKeys='TLS_SECRET|PULL_SECRET|PULL_SECRETS|LICENSE_SECRET|SECRET_NAME|CREDENTIALS_SOURCE|CLEANUP_SECRETS|TLSSECRET|PULLSECRET|PULLSECRETS|SECRETNAME'
+
+function removeSensitiveDataFiles {
+    local rsdFile rsdSafe rsdFlag=() rsdIdx
+    for rsdFile in "$@"; do
+        file="$rsdFile"; rsdFailed=0
+        # Paths with spaces or special characters: redact the file under a safe name, then put it back
+        if [[ "${file#$TEMPDIR/}" =~ [^A-Za-z0-9._/@+=,%~:-] && -f "$file" ]]; then
+            if [[ "${file#$TEMPDIR/}" == */assets/* || "${file#$TEMPDIR/}" == assets/* ]]; then
+                rsdSafe="$TEMPDIR/${file#$TEMPDIR/}"; rsdSafe="${rsdSafe%%/assets/*}/assets/.get-k8s-info-safe"
+            else
+                rsdSafe="$TEMPDIR/.get-k8s-info/safe"
+            fi
+            mkdir -p "$rsdSafe" 2>> $logfile
+            rsdSafe="$rsdSafe/$(basename "$file" | tr -c 'A-Za-z0-9._@+=,%~:\n-' '_')"
+            if mv -f "$file" "$rsdSafe" 2>> $logfile; then
+                removeSensitiveData "$rsdSafe"
+                mv -f "$rsdSafe" "$rsdFile" 2>> $logfile
+            fi
+            rmdir "${rsdSafe%/*}" 2> /dev/null
+            continue
+        fi
+        rsdMsg="        - Removing sensitive data from ${file#*/*/*/}"
+        printf '%s\n' "$rsdMsg"; printf '%s\n' "$rsdMsg" >> $logfile
         isSensitive='false'
-        userContent='false'
+        # SASDeployment custom resources have a dedicated function
+        if [[ -s "$file" && ( "$file" == */describe/sasdeployments.txt || "$file" == */yaml/sasdeployments.yaml || "$file" == */json/sasdeployments.json ) ]]; then
+            redactSasDeployment "$file"
+            continue
+        fi
         # If file isn't empty
         if [ -s "$file" ]; then
+            rsdLoad
+            # Files collected read-only (tar keeps the permissions from $deploy) are made writable, or else replaced by a
+            # new file: the redacted content is written to the file itself
+            if [[ ! -w "$file" ]]; then
+                chmod u+w "$file" 2>> $logfile
+                if [[ ! -w "$file" ]]; then
+                    [[ -w "${file%/*}" ]] || chmod u+w "${file%/*}" 2>> $logfile
+                    rm -f "$file" 2>> $logfile; rsdDirty=1
+                fi
+            fi
+            rsdOut="$TEMPDIR/.get-k8s-info/rsd.$BASHPID"
+            if [[ ! -d "$TEMPDIR/.get-k8s-info" ]]; then rsdOut="$file.parsed"; fi
             # If file is part of the deployment assets
             isAsset='false'
-            if grep -E \.get-k8s-info.tmp\..{10}/assets/ <<< $file > /dev/null 2>&1; then
+            if [[ "$file" =~ $rsdReAsset ||  "$file" == "$TEMPDIR/.get-k8s-info/usercontent/"*/assets/* ]]; then
                 isAsset='true'
-                # If file contains Secrets
-                if [ $(grep -c '^kind: Secret$' $file) -gt 0 ]; then
-                    if [[ $(head -1 $file) != '---' ]]; then
-                        sed -i '1i\---' $file
-                    fi
-                    if [[ $(tail -1 $file) != '---' ]]; then
-                        sed -i '$ a\---' $file
-                    fi
-                    secretStartLines=($(grep -n '^---$\|^kind: Secret$' $file | grep 'kind: Secret' -B1 --no-group-separator | grep -v Secret | cut -d ':' -f1))
-                    secretEndLines=($(grep -n '^---$\|^kind: Secret$' $file | grep 'kind: Secret' -A1 --no-group-separator | grep -v Secret | cut -d ':' -f1))
-                    if [[ $[ ${secretStartLines[0]} -1 ] -ne 0 ]]; then
-                        sed -n 1,$[ ${secretStartLines[0]} -1 ]p $file > $file.parsed 2>> $logfile
-                    fi
-                    i=0
-                    while [ $i -lt ${#secretStartLines[@]} ]
-                    do
-                        if [[ $i -gt 0 && ${secretStartLines[i]} -gt ${secretEndLines[i-1]} ]]; then
-                            # Preserve documents located between this Secret and the previous one
-                            printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                            if [[ $[ ${secretStartLines[i]} - 1 ] -ge $[ ${secretEndLines[i-1]} + 1 ] ]]; then
-                                sed -n $[ ${secretEndLines[i-1]} + 1 ],$[ ${secretStartLines[i]} - 1 ]p $file >> $file.parsed 2>> $logfile
-                            fi
-                        fi
-                        isSensitive='false'
-                        secretName=''
-                        printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                        while IFS="" read -r p || [ -n "$p" ]
-                        do
-                            if [[ $isSensitive == 'true' ]]; then
-                                if [[ ${p::2} == '  ' && ! ${p} =~ 'SAS_LICENSE' && ${secretName} != 'sas-viya' ]]; then
-                                    if [[ ${p:2:1} != ' ' ]]; then
-                                        printf '%s: %s\n' "${p%%:*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
-                                    fi
-                                else
-                                    isSensitive='false'
-                                    if [ "${p}" != '---' ]; then printf '%s\n' "${p}" >> $file.parsed 2>> $logfile; fi
-                                fi
-                            else
-                                if [ "${p}" != '---' ]; then printf '%s\n' "${p}" >> $file.parsed 2>> $logfile; fi
-                                if [[ "${p}" == '  name: '* ]]; then secretName="${p##*: }"; fi
-                                if [[ "${p}" == 'data:'* || "${p}" == 'stringData:'* ]]; then isSensitive='true'; fi
-                            fi
-                        done < <(sed -n $[ ${secretStartLines[i]} + 1 ],$[ ${secretEndLines[i]} - 1 ]p $file 2>> $logfile)
-                        i=$[ $i + 1 ]
-                    done
-                    printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                    sed -n $[ ${secretEndLines[-1]} + 1 ],\$p $file >> $file.parsed 2>> $logfile
-                    mv -f $file.parsed $file 2>> $logfile
+                # Secrets, SecretGenerators and PatchTransformers: see rsdPhase
+                rsdJoin
+                if [[ "$rsdJoined" == *$'\nkind: Secret\n'* ]]; then rsdPhase Secret; fi
+                rsdJoin
+                if [[ "$rsdJoined" == *$'\nkind: SecretGenerator\n'* ]]; then rsdPhase SecretGenerator; fi
+                rsdJoin
+                if [[ "$rsdJoined" == *$'\nkind: PatchTransformer\n'* ]]; then rsdPhase PatchTransformer; fi
+                # If file contains a secretGenerator section (e.g. kustomization.yaml)
+                rsdJoin
+                if [[ "$rsdJoined" =~ $rsdReGen ]]; then
+                    rsdFlush; redactSecretGeneratorLiterals $file; rsdLoad
                 fi
-                # If file contains SecretGenerators
-                if [ $(grep -c '^kind: SecretGenerator$' $file) -gt 0 ]; then
-                    if [[ $(head -1 $file) != '---' ]]; then
-                        sed -i '1i\---' $file
-                    fi
-                    if [[ $(tail -1 $file) != '---' ]]; then
-                        sed -i '$ a\---' $file
-                    fi
-                    secretGenStartLines=($(grep -n '^---$\|^kind: SecretGenerator$' $file | grep 'kind: SecretGenerator' -B1 --no-group-separator | grep -v SecretGenerator | cut -d ':' -f1))
-                    secretGenEndLines=($(grep -n '^---$\|^kind: SecretGenerator$' $file | grep 'kind: SecretGenerator' -A1 --no-group-separator | grep -v SecretGenerator | cut -d ':' -f1))
-                    if [[ $[ ${secretGenStartLines[0]} -1 ] -ne 0 ]]; then
-                        sed -n 1,$[ ${secretGenStartLines[0]} -1 ]p $file > $file.parsed 2>> $logfile
-                    fi
-                    i=0
-                    while [ $i -lt ${#secretGenStartLines[@]} ]
-                    do
-                        if [[ $i -gt 0 && ${secretGenStartLines[i]} -gt ${secretGenEndLines[i-1]} ]]; then
-                            # Preserve documents located between this SecretGenerator and the previous one
-                            printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                            if [[ $[ ${secretGenStartLines[i]} - 1 ] -ge $[ ${secretGenEndLines[i-1]} + 1 ] ]]; then
-                                sed -n $[ ${secretGenEndLines[i-1]} + 1 ],$[ ${secretGenStartLines[i]} - 1 ]p $file >> $file.parsed 2>> $logfile
-                            fi
-                        fi
-                        isSensitive='false'
-                        isCertificate='false'
-                        printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                        while IFS="" read -r p || [ -n "$p" ]
-                        do
-                            if [[ $isSensitive == 'true' ]]; then
-                                if [[ "${p}" != '- |' ]]; then
-                                    if [[ "${p}" =~ '=' && $isCertificate == 'false' && ! "${p}" =~ 'SAS_LICENSE' ]]; then
-                                        printf '%s=%s\n' "${p%%=*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
-                                        if [[ "${p}" =~ '-----BEGIN' ]]; then
-                                            isCertificate='true'
-                                        fi
-                                    elif [[ "${p}" =~ '-----END' ]]; then
-                                        isCertificate='false'
-                                    elif [[ "${p:1:1}" != ' ' || "${p}" =~ 'SAS_LICENSE' ]]; then
-                                        isSensitive='false'
-                                        printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                                    fi
-                                else
-                                    printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                                fi
-                            else
-                                printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                                if [[ "${p}" == 'literals:'* ]]; then isSensitive='true'; fi
-                            fi
-                        done < <(sed -n $[ ${secretGenStartLines[i]}+1 ],$[ ${secretGenEndLines[i]}-1 ]p $file 2>> $logfile)
-                        i=$[ $i + 1 ]
-                    done
-                    printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                    sed -n $[ ${secretGenEndLines[-1]} + 1 ],\$p $file >> $file.parsed 2>> $logfile
-                    mv -f $file.parsed $file 2>> $logfile
-                fi
-                # If file contains PatchTransformers
-                if [ $(grep -c '^kind: PatchTransformer$' $file) -gt 0 ]; then
-                    if [[ $(head -1 $file) != '---' ]]; then
-                        sed -i '1i\---' $file
-                    fi
-                    if [[ $(tail -1 $file) != '---' ]]; then
-                        sed -i '$ a\---' $file
-                    fi
-                    patchStartLines=($(grep -n '^---$\|^kind: PatchTransformer$' $file | grep 'kind: PatchTransformer' -B1 --no-group-separator | grep -v PatchTransformer | cut -d ':' -f1))
-                    patchEndLines=($(grep -n '^---$\|^kind: PatchTransformer$' $file | grep 'kind: PatchTransformer' -A1 --no-group-separator | grep -v PatchTransformer | cut -d ':' -f1))
-                    if [[ $[ ${patchStartLines[0]} -1 ] -ne 0 ]]; then
-                        sed -n 1,$[ ${patchStartLines[0]} -1 ]p $file > $file.parsed 2>> $logfile
-                    fi
-                    i=0
-                    while [ $i -lt ${#patchStartLines[@]} ]
-                    do
-                        if [[ $i -gt 0 && ${patchStartLines[i]} -gt ${patchEndLines[i-1]} ]]; then
-                            # Preserve documents located between this PatchTransformer and the previous one
-                            printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                            if [[ $[ ${patchStartLines[i]} - 1 ] -ge $[ ${patchEndLines[i-1]} + 1 ] ]]; then
-                                sed -n $[ ${patchEndLines[i-1]} + 1 ],$[ ${patchStartLines[i]} - 1 ]p $file >> $file.parsed 2>> $logfile
-                            fi
-                        fi
-                        isSensitive='false'
-                        inTarget='false'
-                        printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                        while IFS="" read -r p || [ -n "$p" ]
-                        do
-                            if [[ "${p}" == 'target:' ]]; then
-                                inTarget='true'
-                            fi
-                            if [[ $inTarget == 'true' && "${p}" == '  kind: Secret' ]]; then
-                                isSensitive='true'
-                            fi
-                        done < <(sed -n $[ ${patchStartLines[i]}+1 ],$[ ${patchEndLines[i]}-1 ]p $file 2>> $logfile)
-                        while IFS="" read -r p || [ -n "$p" ]
-                        do
-                            if [[ $isSensitive == 'true' && "${p}" =~ 'value:' ]]; then
-                                printf '%s: %s\n' "${p%%:*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
-                            else
-                                printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                            fi
-                        done < <(sed -n $[ ${patchStartLines[i]}+1 ],$[ ${patchEndLines[i]}-1 ]p $file 2>> $logfile)
-                        i=$[ $i + 1 ]
-                    done
-                    printf '%s\n' "---" >> $file.parsed 2>> $logfile
-                    sed -n $[ ${patchEndLines[-1]} + 1 ],\$p $file >> $file.parsed 2>> $logfile
-                    mv -f $file.parsed $file 2>> $logfile
+                # If file contains a SASDeployment (e.g. sasdeployment.yaml): userContent repeats all the deployment assets
+                if [[ ${file##*/} == *.yaml || ${file##*/} == *.yml ]] && { rsdJoin; [[ "$rsdJoined" =~ $rsdReSas ]]; }; then
+                    rsdFlush; redactSasDeployment $file asset; rsdLoad
                 fi
             fi
             # Redact sensitive JSON values, keeping the rest of the line
             # (e.g. configurationservice/configurations/<uuid>={..."relyingPartySecret": "..."...})
             if [ ${file##*/} == 'sas-consul-server_sas-bootstrap-config_kv_read.txt' ]; then
-                sed -i -E "${jsonSensitiveSed[@]}" $file 2>> $logfile
+                rsdFlush; sed -i -E "${jsonSensitiveSed[@]}" $file 2>> $logfile; rsdLoad
             elif [[ $isAsset == 'true' && ${file##*/} == *.json ]]; then
-                sed -i -E "${jsonSensitiveSed[@]}" "${embeddedCredSed[@]}" $file 2>> $logfile
+                rsdFlush; sed -i -E "${jsonSensitiveSed[@]}" "${embeddedCredSed[@]}" $file 2>> $logfile; rsdLoad
             fi
             inSecretData='false'
+            yamlSkip=-1
+            tfSkip=''
+            tfDepth=0
             propSkip='false'
             propFileIsSecret='false'
             fileNameLower="${file##*/}"; fileNameLower="${fileNameLower,,}"
             if [[ "${fileNameLower}" == *secret* ]]; then propFileIsSecret='true'; fi
-            while IFS="" read -r p || [ -n "$p" ]
+            # The redacted lines replace the content of the file (read in rsdLines)
+            rsdOut="$file"
+            if ! { : > "$file"; } 2>> $logfile; then
+                rm -f "$file" 2>> $logfile
+                rsdFailed=1
+                printf 'WARNING: %s could not be redacted and was removed from the output\n' "${file#$TEMPDIR/}" | tee -a $logfile >&2
+                continue
+            fi
+            # YAML files: a flag per line, from the whole document (kustomize writes 'kind' after 'data'):
+            #   c  ConfigMap document (one 'kind: ConfigMap' line): kept. Sensitive data doesn't belong in a ConfigMap, it
+            #      must be noticed (and its values are often names, e.g. of a Secret)
+            #   r  value to redact: a key ending with a sensitive word, in any case (clientSecret, api_token), or the 'value'
+            #      next to a 'name' (environment variable) or 'path' (JSON patch) that names something sensitive
+            #   k  kept: 'name' and 'path' lines (names, not secrets)
+            rsdFlag=()
+            if [[ ${file##*/} == *.yaml || ${file##*/} == *.yml ]]; then
+                mapfile -t rsdFlag < <(printf '%s\n' "${rsdLines[@]}" | LC_ALL=C awk -v names="$rsdNameKeys" '
+                    function lc(x) { return tolower(x) }
+                    # Names of a Secret or settings, not secrets (as redactPropertiesLine)
+                    function isName(k,  u) { u = toupper(k); gsub(/[^A-Z0-9]/, "_", u); return u ~ ("(" names ")$") }
+                    function sensKey(k,  l) { l = lc(k); gsub(/[^a-z0-9]/, "", l)
+                        return l ~ /(secret|password|passwd|pwd|token|credentials?)(key|value)?$/ && !isName(k) }
+                    # A name ending with a sensitive word (a value in the middle, e.g. ..._TOKEN_DIR, is a location)
+                    function sensName(v) { return sensKey(v) }
+                    function out(  j) { for (j = 1; j <= n; j++) print ((nk == 1 && cm) ? "c" : (fl[j] != "" ? fl[j] : "-")); n = nk = cm = 0; delete fl; delete blk; flushBlocks() }
+                    function flushBlocks(  id) {
+                        for (id in vline) if (sens[id]) fl[vline[id]] = "r"
+                        delete vline; delete sens
+                    }
+                    /^---([ \t].*)?\r?$/ { flushBlocks(); out(); print "-"; next }
+                    {
+                        n++; l = $0; sub(/\r$/, "", l)
+                        if (l ~ /^kind:/) { nk++; if (l ~ /^kind:[ \t]*["\047]?ConfigMap["\047]?[ \t]*(#.*)?$/) cm = 1 }
+                        if (l ~ /^[ \t]*(#|$)/) next
+                        match(l, /^ */); c = RLENGTH; rest = substr(l, c + 1); dash = 0
+                        while (rest ~ /^- +/) { match(rest, /^- +/); c += RLENGTH; rest = substr(rest, RLENGTH + 1); dash = 1 }
+                        # Mappings deeper than this line ended; a list item starts a new one
+                        for (k in blk) if (k + 0 > c || (dash && k + 0 == c)) delete blk[k]
+                        if (!(c in blk)) blk[c] = ++ids
+                        id = blk[c]
+                        if (!match(rest, /^("[^"]*"|\047[^\047]*\047|[^ :#"\047][^:]*):([ \t]|$)/)) next
+                        key = substr(rest, 1, RLENGTH); sub(/:[ \t]*$/, "", key); gsub(/^["\047]|["\047]$/, "", key)
+                        val = substr(rest, RLENGTH + 1); sub(/^[ \t]+/, "", val); sub(/[ \t]+$/, "", val)
+                        v = val; gsub(/^["\047]|["\047]$/, "", v)
+                        # name and path hold names: kept, even with a sensitive word (e.g. ..._SECRET_NAME)
+                        if (key == "name" && val != "") { fl[n] = "k"; if (sensName(v)) sens[id] = 1 }
+                        else if (key == "path" && v ~ /^\//) { fl[n] = "k"; if (sensName(substr(v, match(v, /[^\/]*$/)))) sens[id] = 1 }
+                        else if (key == "value") vline[id] = n
+                        else if (val != "" && val !~ /^(true|false|\{\{ sensitive data removed \}\}|.\{\{ sensitive data removed \}\}.)$/ && sensKey(key)) fl[n] = "r"
+                    }
+                    END { flushBlocks(); out() }')
+            fi
+            rsdIdx=-1
+            for p in "${rsdLines[@]}"
             do
+                rsdIdx=$((rsdIdx + 1))
                 if [ ${file##*/} == 'sas-consul-server_sas-bootstrap-config_kv_read.txt' ]; then
                     # New key
                     if [[ "${p}" =~ 'config/' || "${p}" =~ 'configurationservice/' ]]; then
@@ -845,64 +3003,84 @@ function removeSensitiveData {
                             if [[ "${p}" =~ '-----BEGIN' ]]; then
                                 isCertificate='true'
                             fi
-                            printf '%s=%s\n' "${p%%=*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                            printf '%s=%s\n' "${p%%=*}" '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
                         elif [[ "${p}" =~ 'pwd=' ]] ;then
-                            printf '%s%s%s\n' "${p%%pwd*}" 'pwd={{ sensitive data removed }};' "$(cut -d ';' -f2- <<< ${p##*pwd=})" >> $file.parsed 2>> $logfile
+                            printf '%s%s%s\n' "${p%%pwd*}" 'pwd={{ sensitive data removed }};' "$(cut -d ';' -f2- <<< ${p##*pwd=})" >> "$rsdOut" 2>> $logfile
                         else
-                            printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                            printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                         fi
                     elif [[ "${p::6}" != 'config' ]]; then
                         # Multi-line value
                         isSensitive='false'
                         p_lower="${p,,}"
                         if [[ "${p_lower}" =~ 'password' || "${p_lower}" =~ 'pass' || "${p_lower}" =~ 'pwd' || "${p_lower}" =~ 'secret' || "${p_lower}" =~ 'token' ]]; then
-                            printf '%s\n' '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                            printf '%s\n' '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
                         elif [ $isCertificate == 'true' ]; then
                             if [[ "${p}" =~ '-----END' ]]; then
                                 isCertificate='false'
                             fi
                         else
-                            printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                            printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                         fi
                     elif [ $isSensitive == 'false' ]; then
-                        printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                     fi
                 elif [ ${file##*/} == 'terraform.tfvars' ]; then
-                    if [[ "${p}" =~ 'secret' || "${p}" =~ 'password' ]]; then
-                        printf '%s = %s\n' "${p%%=*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                    # Skip the remaining lines of a multi-line value that was removed (map, list or heredoc)
+                    if [[ -n "${tfSkip}" ]]; then
+                        if [[ "${tfSkip}" == '<<'* ]]; then
+                            if [[ "${p}" =~ ^[[:space:]]*"${tfSkip#<<}"[[:space:]]*$ ]]; then tfSkip=''; fi
+                        else
+                            tfDepth=$(( tfDepth + $(tr -cd '{[' <<< "${p}" | wc -c) - $(tr -cd '}]' <<< "${p}" | wc -c) ))
+                            if [[ $tfDepth -le 0 ]]; then tfSkip=''; fi
+                        fi
+                        continue
+                    fi
+                    if [[ ( "${p}" =~ 'secret' || "${p}" =~ 'password' ) && "${p}" == *=* ]]; then
+                        tfKey="${p%%=*}"; tfKey="${tfKey%"${tfKey##*[![:space:]]}"}"
+                        tfValue="${p#*=}"; tfValue="${tfValue#"${tfValue%%[![:space:]]*}"}"
+                        printf '%s = "%s"\n' "${tfKey}" '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
+                        if [[ "${tfValue}" =~ ^\<\<-?[[:space:]]*([A-Za-z0-9_]+) ]]; then
+                            tfSkip="<<${BASH_REMATCH[1]}"
+                        elif [[ "${tfValue}" == [\{\[]* ]]; then
+                            tfDepth=$(( $(tr -cd '{[' <<< "${tfValue}" | wc -c) - $(tr -cd '}]' <<< "${tfValue}" | wc -c) ))
+                            if [[ $tfDepth -gt 0 ]]; then tfSkip='brackets'; fi
+                        fi
                     else
-                        printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                     fi
                 elif [[ ${file##*/} =~ 'ansible-vars.yaml' ]]; then
-                    if [[ "${p}" =~ 'SECRET' || "${p}" =~ 'PASSWORD' || "${p}" =~ 'password:' ]]; then
-                        printf '%s: %s\n' "${p%%:*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                    # Skip the remaining lines of a multi-line value that was removed
+                    if yamlSkipValueLine "${p}"; then continue; fi
+                    if [[ ( "${p}" =~ 'SECRET' || "${p}" =~ 'PASSWORD' || "${p}" =~ 'password:' ) && "${p}" == *:* ]]; then
+                        yamlRedactValue "${p}"
                     else
-                        printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                     fi
                 elif [[ $isAsset == 'true' && ( ${file##*/} == *.properties || ${file##*/} == *.env ) ]]; then
                     redactPropertiesLine "${p}"
                 elif [[ $isAsset == 'true' && ${file##*/} == *.json ]]; then
                     # Already redacted by sed before the loop
-                    printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                    printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                 elif [[ ${file} == */describe/secrets.txt ]]; then
                     # 'kubectl describe secret' prints only the size of each key, except for the 'token' key of
                     # service account token secrets, whose value is printed in full. Redact any value that isn't a size.
                     if [[ $inSecretData == 'true' ]]; then
                         if [[ -z "${p}" || "${p}" == 'Name:'* ]]; then
                             inSecretData='false'
-                            printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                            printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                         elif [[ "${p}" =~ ^([^:]+:[[:space:]]*)(.*)$ ]]; then
                             secretDataKey="${BASH_REMATCH[1]}"
                             if [[ "${BASH_REMATCH[2]}" =~ ^[0-9]+\ bytes$ ]]; then
-                                printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                                printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                             else
-                                printf '%s%s\n' "${secretDataKey}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                                printf '%s%s\n' "${secretDataKey}" '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
                             fi
                         else
-                            printf '%s\n' '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                            printf '%s\n' '{{ sensitive data removed }}' >> "$rsdOut" 2>> $logfile
                         fi
                     else
-                        printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                         if [[ "${p}" == '====' && $inSecretData == 'header' ]]; then
                             inSecretData='true'
                         elif [[ "${p}" == 'Data' ]]; then
@@ -913,50 +3091,1194 @@ function removeSensitiveData {
                     fi
                 elif [[ ${file##*/} == 'tasks' || ${file##*/} == 'kubectl_errors.log' ]]; then
                     if [[ "${p}" =~ 'Authorization: ' ]]; then
-                        printf "%s'Authorization: %s'%s\n" "${p%%\'*}" '{{ sensitive data removed }}' "${p##*\'}" >> $file.parsed 2>> $logfile
+                        printf "%s'Authorization: %s'%s\n" "${p%%\'*}" '{{ sensitive data removed }}' "${p##*\'}" >> "$rsdOut" 2>> $logfile
                     else
-                        printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                     fi
                 else # All other files, including YAML
-                    if [[ ( $userContent == 'false' ) && ( "${p}" =~ ':' || "${p}" == '---' ) ]]; then
+                    # Skip the remaining lines of a multi-line value that was removed
+                    if yamlSkipValueLine "${p}"; then continue; fi
+                    # A document separator ('---', also with CRLF line endings) ends a removed value
+                    if [[ "${p}" =~ ':' || "${p}" =~ ^---[[:space:]]*$ ]]; then
                         isSensitive='false'
-                        # Check for Certificates or HardCoded Passwords
-                        if [[ "${p}" =~ '-----BEGIN '  || "${p}" =~ 'PASSWORD'  || "${p}" =~ 'SECRET' || $p =~ 'ssword: ' ]]; then
+                        # Check for Certificates or HardCoded Passwords (not in ConfigMaps; see rsdFlag)
+                        if [[ "${rsdFlag[rsdIdx]}" == 'r' ]] || { [[ "${rsdFlag[rsdIdx]}" != [ck] ]] && [[ "${p}" =~ '-----BEGIN '  || "${p}" =~ 'PASSWORD'  || "${p}" =~ 'SECRET' || $p =~ 'ssword: ' ]]; }; then
                             isSensitive='true'
-                            printf '%s: %s\n' "${p%%:*}" '{{ sensitive data removed }}' >> $file.parsed 2>> $logfile
+                            yamlRedactValue "${p}"
                         else
-                            printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
+                            printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                         fi
-                        if [[ "${p}" == '  User Content:' || "${p}" == '  userContent:' || "${p}" == '    userContent:' ]]; then
-                            userContent='true'
-                            printf '%s\n' '    {{ sensitive data removed }}' >> $file.parsed 2>> $logfile
-                        elif [[ "${p}" == '                "userContent": {' ]]; then
-                            userContent='true'
-                            printf '%s\n' '                    "files": "{{ sensitive data removed }}"' >> $file.parsed 2>> $logfile
-                        fi
-                    # Print only if not sensitive and not "User content"
+                    # Print only if not sensitive
                     elif [ $isSensitive == 'false' ]; then
-                        if [ $userContent == 'true' ]; then 
-                            if [[ "${p}" == 'Status:' || "${p}" == 'status:' || "${p}" == '  status:' ]]; then
-                                userContent='false'
-                                printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                            elif [[ "${p}" == '            "status": {' ]]; then
-                                printf '%s\n' '                    }' >> $file.parsed 2>> $logfile
-                                printf '%s\n' '                }' >> $file.parsed 2>> $logfile
-                                printf '%s\n' '            },' >> $file.parsed 2>> $logfile
-                                userContent='false'
-                                printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                            fi
-                        else
-                            printf '%s\n' "${p}" >> $file.parsed 2>> $logfile
-                        fi
+                        printf '%s\n' "${p}" >> "$rsdOut" 2>> $logfile
                     fi
                 fi
-            done < $file
-            rm -f $file 2>> $logfile
-            mv -f $file.parsed $file 2>> $logfile
+            done
+            if [[ -e "$file.parsed" ]]; then rm -f "$file.parsed" 2>> $logfile; fi
         fi
     done
+}
+# --- Support level, updates and reconcile of the release deployed ------------------------------------------------------
+# Fields of a SASDeployment (the SAS Deployment Operator copies the support level and the latest releases from SAS):
+#   R <cadence name> <version> <release> <support end> <support level>
+#   V|C <version> <release> <matches the deployed release>   (latest release of the version, of the cadence)
+#   K <type> <status> <reason> <time> <message>   (conditions; a message on several lines continues on untagged lines)
+ucCrStatusPath='R{"\t"}{.status.cadenceName}{"\t"}{.status.cadenceVersion}{"\t"}{.status.cadenceRelease}{"\t"}{.status.supportEnd}{"\t"}{.status.supportLevel}{"\n"}V{"\t"}{.status.latest.releaseForVersion.cadenceVersion}{"\t"}{.status.latest.releaseForVersion.cadenceRelease}{"\t"}{.status.latest.releaseForVersion.matchesDeployedRelease}{"\n"}C{"\t"}{.status.latest.releaseForCadence.cadenceVersion}{"\t"}{.status.latest.releaseForCadence.cadenceRelease}{"\t"}{.status.latest.releaseForCadence.matchesDeployedRelease}{"\n"}{range .status.conditions[*]}K{"\t"}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.lastTransitionTime}{"\t"}{.message}{"\n"}{end}'
+# Status of the first SASDeployment of a namespace ($1), as above (nothing without a SASDeployment).
+# ucToday (YYYY-MM-DD), when set, replaces the current date in the support checks (tests).
+function ucSasDeploymentStatus {
+    $KUBECTLCMD -n "$1" get sasdeployment -o jsonpath="{range .items[0:1]}$ucCrStatusPath{end}" 2> /dev/null
+}
+# Support, Updates and Reconcile lines ("<label><TAB><text>", the label is empty on continuation lines).
+# $1: release id (S:YYYY.MM, L:YYYY.MM), $2: today (YYYY-MM-DD), $3: Kubernetes minor versions of the cluster
+# (e.g. "1.33 1.32"), $4: OpenShift version of the cluster (e.g. "4.21", empty if not OpenShift), stdin: the SASDeployment status (ucSasDeploymentStatus), empty without the operator.
+# Without a SASDeployment, the end of Standard Support is estimated: Stable releases are supported until the fourth
+# next release (third Thursday of the version month + 4), LTS releases for 24 months from their release (version
+# month + 2), on the third Thursday.
+function ucSupportStatus {
+    local k8s ocp
+    k8s=$(ucRules | LC_ALL=C awk -F '\t' -v id="$1" '$1 == "k8s" && $2 == id { print $3; exit }')
+    ocp=$(ucRules | LC_ALL=C awk -F '\t' -v id="$1" '$1 == "ocp" && $2 == id { print $3; exit }')
+    LC_ALL=C awk -F '\t' -v id="$1" -v today="$2" -v minors="$3" -v k8s="$k8s" -v ov="$4" -v ocp="$ocp" "$ucAwkRel"'
+        # Days since 1970-01-01, day of the week (0: Sunday), third Thursday of a month
+        function days(y, m, d) { if (m <= 2) { y--; m += 12 } return 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + d - 719469 }
+        function thirdThu(y, m,   w) { w = (days(y, m, 1) + 4) % 7; return sprintf("%04d-%02d-%02d", y, m, 1 + (4 - w + 7) % 7 + 14) }
+        function plus(v, k,   a, y, m) { split(v, a, "."); y = a[1]; m = a[2] + k; y += int((m - 1) / 12); m = (m - 1) % 12 + 1; return thirdThu(y, m) }
+        function dnum(s) { return days(substr(s, 1, 4) + 0, substr(s, 6, 2) + 0, substr(s, 9, 2) + 0) }
+        $1 == "R" { cr = 1; end = substr($5, 1, 10); level = $6; next }
+        $1 == "V" { vv = $2; vr = $3; vm = $4; next }
+        $1 == "C" { cv = $2; cr2 = $3; cm = $4; next }
+        $1 == "K" { nk++; kt[nk] = $2; ks[nk] = $3; kr[nk] = $4; kd[nk] = $5; km[nk] = $6; for (i = 7; i <= NF; i++) km[nk] = km[nk] " " $i; next }
+        nk { km[nk] = km[nk] " " $0 }
+        END {
+            ver = substr(id, 3)
+            # Support
+            if (end != "") {
+                left = dnum(end) - dnum(today)
+                if (left < 0) s = "LIMITED SUPPORT since " end (level == "SUPPORTED" ? " (the SASDeployment still says SUPPORTED)" : " (SASDeployment status)")
+                else s = "Standard Support until " end (left <= 30 ? ", in " left " day(s)" : "") " (SASDeployment status" (level != "SUPPORTED" && level != "" ? ": " level : "") ")"
+            } else if (id ~ /^[SL]:[0-9][0-9][0-9][0-9]\.[0-9][0-9]$/ && vnum(ver) >= 202209) {
+                e = (substr(id, 1, 1) == "S" ? plus(ver, 4) : plus(ver, 26)); left = dnum(e) - dnum(today)
+                if (left < -7) s = "LIMITED SUPPORT since about " e " (estimated)"
+                else if (left <= 7) s = "Standard Support ends around " e " (estimated)"
+                else s = "Standard Support until about " e " (estimated)"
+            } else if (id != "") s = "LIMITED SUPPORT (estimated)"
+            else s = "not available"
+            print "Support\t" s
+            # Standard Support also requires a supported Kubernetes version (OpenShift version on OpenShift)
+            if (ov != "") {
+                if (ocp != "" && !index(" " ocp " ", " " ov " ")) print "\tStandard Support requires a supported OpenShift version: " ocp " (the cluster runs " ov ")"
+            } else if (k8s != "" && minors != "") {
+                n = split(minors, mv, " "); split(k8s, kv, " "); for (i in kv) ok[kv[i]] = 1; bad = ""
+                for (i = 1; i <= n; i++) if (!(mv[i] in ok) && index(" " bad " ", " " mv[i] " ") == 0) bad = bad (bad == "" ? "" : " ") mv[i]
+                if (bad != "") print "\tStandard Support requires a supported Kubernetes version: " k8s " (the cluster runs " minors ")"
+            }
+            # Updates (SASDeployment only)
+            if (cr) {
+                u = ""
+                if (cv != "" && vnum(cv) > vnum(ver)) u = "version update available: " relname(substr(id, 1, 2) cv) (cr2 != "" ? " (release " cr2 ")" : "")
+                if (vr != "" && vm == "false") u = u (u != "" ? "; " : "") "patch update available: release " vr " of " (vv != "" ? vv : ver)
+                if (u == "" && (vr != "" || cr2 != "")) u = "up to date (SASDeployment status)"
+                if (u != "") print "Updates\t" u
+            }
+            # Reconcile: the conditions of the SASDeployment
+            for (i = 1; i <= nk; i++) {
+                t = kd[i]; sub(/T/, " ", t); sub(/Z$/, " UTC", t)
+                line = (kt[i] == "Ready" ? (ks[i] == "True" ? "Ready" : "NOT READY") : kt[i] ": " ks[i]) (kr[i] != "" ? " (" kr[i] ")" : "") (t != "" ? " on " t : "") (km[i] != "" ? ": " km[i] : "")
+                print (i == 1 ? "Reconcile" : "") "\t" line
+            }
+        }'
+}
+# Docker images of sas-orchestration (with or without a registry in the name), with all their tags
+function sasOrchestrationImages {
+    local ids
+    ids=$(docker image ls 2>> $logfile | awk '$1 ~ /(^|\/)sas-orchestration$/ { print $3 }' | sort -u)
+    if [[ -n "$ids" ]]; then docker image ls 2>> $logfile | grep -F "$ids"; fi
+}
+# Release rules (Kubernetes and Kustomize versions, update paths, sas-bases changes, pod changes, notes) used by the
+# assets validation and upgrade checks reports. Generated by rules/build_rules.py from the SAS documentation and the
+# sas-bases of each release: don't edit by hand (see rules/README.md).
+function ucRules {
+    cat <<'GKI_RULES'
+rel	L:2022.1	1
+rel	S:2022.09	2
+rel	L:2022.09	3
+rel	S:2022.10	4
+rel	S:2022.11	5
+rel	S:2022.12	6
+rel	S:2023.01	7
+rel	S:2023.02	8
+rel	S:2023.03	9
+rel	L:2023.03	10
+rel	S:2023.04	11
+rel	S:2023.05	12
+rel	S:2023.06	13
+rel	S:2023.07	14
+rel	S:2023.08	15
+rel	S:2023.09	16
+rel	S:2023.10	17
+rel	L:2023.10	18
+rel	S:2023.11	19
+rel	S:2023.12	20
+rel	S:2024.01	21
+rel	S:2024.02	22
+rel	S:2024.03	23
+rel	L:2024.03	24
+rel	S:2024.04	25
+rel	S:2024.05	26
+rel	S:2024.06	27
+rel	S:2024.07	28
+rel	S:2024.08	29
+rel	S:2024.09	30
+rel	L:2024.09	31
+rel	S:2024.10	32
+rel	S:2024.11	33
+rel	S:2024.12	34
+rel	S:2025.01	35
+rel	S:2025.02	36
+rel	S:2025.03	37
+rel	L:2025.03	38
+rel	S:2025.04	39
+rel	S:2025.05	40
+rel	S:2025.06	41
+rel	S:2025.07	42
+rel	S:2025.08	43
+rel	S:2025.09	44
+rel	L:2025.09	45
+rel	S:2025.10	46
+rel	S:2025.11	47
+rel	S:2025.12	48
+rel	S:2026.01	49
+rel	S:2026.02	50
+rel	S:2026.03	51
+rel	L:2026.03	52
+rel	S:2026.04	53
+rel	S:2026.05	54
+rel	S:2026.06	55
+rel	S:2026.07	56
+rel	S:2026.08	57
+rel	S:2026.09	58
+rel	L:2026.09	59
+rel	S:2026.10	60
+rel	S:2026.11	61
+k8s	L:2022.09	1.21 1.22 1.23 1.24
+k8s	S:2023.03	1.23 1.24 1.25
+k8s	L:2023.03	1.23 1.24 1.25
+k8s	S:2023.04	1.23 1.24 1.25
+k8s	S:2023.05	1.24 1.25 1.26
+k8s	S:2023.06	1.24 1.25 1.26
+k8s	S:2023.07	1.24 1.25 1.26
+k8s	S:2023.08	1.24 1.25 1.26
+k8s	S:2023.09	1.25 1.26 1.27
+k8s	S:2023.10	1.25 1.26 1.27
+k8s	L:2023.10	1.25 1.26 1.27
+k8s	S:2023.11	1.25 1.26 1.27
+k8s	S:2023.12	1.25 1.26 1.27
+k8s	S:2024.01	1.25 1.26 1.27
+k8s	S:2024.02	1.26 1.27 1.28
+k8s	S:2024.03	1.26 1.27 1.28
+k8s	L:2024.03	1.26 1.27 1.28
+k8s	S:2024.04	1.26 1.27 1.28
+k8s	S:2024.05	1.27 1.28 1.29
+k8s	S:2024.06	1.27 1.28 1.29
+k8s	S:2024.07	1.27 1.28 1.29
+k8s	S:2024.08	1.27 1.28 1.29
+k8s	S:2024.09	1.28 1.29 1.30
+k8s	L:2024.09	1.28 1.29 1.30
+k8s	S:2024.10	1.28 1.29 1.30
+k8s	S:2024.11	1.28 1.29 1.30
+k8s	S:2024.12	1.28 1.29 1.30
+k8s	S:2025.01	1.28 1.29 1.30
+k8s	S:2025.02	1.29 1.30 1.31
+k8s	S:2025.03	1.29 1.30 1.31
+k8s	L:2025.03	1.29 1.30 1.31
+k8s	S:2025.04	1.29 1.30 1.31
+k8s	S:2025.05	1.30 1.31 1.32
+k8s	S:2025.06	1.30 1.31 1.32
+k8s	S:2025.07	1.30 1.31 1.32
+k8s	S:2025.08	1.30 1.31 1.32
+k8s	S:2025.09	1.31 1.32 1.33
+k8s	L:2025.09	1.31 1.32 1.33
+k8s	S:2025.10	1.31 1.32 1.33
+k8s	S:2025.11	1.31 1.32 1.33
+k8s	S:2025.12	1.31 1.32 1.33
+k8s	S:2026.01	1.31 1.32 1.33
+k8s	S:2026.02	1.32 1.33 1.34
+k8s	S:2026.03	1.32 1.33 1.34
+k8s	L:2026.03	1.32 1.33 1.34 1.35
+k8s	S:2026.04	1.32 1.33 1.34
+k8s	S:2026.05	1.33 1.34 1.35
+k8s	S:2026.06	1.33 1.34 1.35
+k8s	S:2026.07	1.33 1.34 1.35
+k8s	S:2026.08	1.33 1.34 1.35
+k8s	S:2026.09	1.34 1.35 1.36
+k8s	L:2026.09	1.34 1.35 1.36
+k8s	S:2026.10	1.34 1.35 1.36
+k8s	S:2026.11	1.34 1.35 1.36
+ocp	L:2022.09	4.8 4.9 4.10 4.11
+ocp	S:2022.10	4.9 4.10 4.11
+ocp	S:2022.11	4.9 4.10 4.11
+ocp	S:2022.12	4.9 4.10 4.11
+ocp	S:2023.01	4.9 4.10 4.11
+ocp	S:2023.02	4.9 4.10 4.11
+ocp	L:2023.03	4.10 4.11 4.12
+ocp	S:2023.04	4.10 4.11 4.12
+ocp	S:2023.05	4.11 4.12 4.13
+ocp	S:2023.06	4.11 4.12 4.13
+ocp	S:2023.07	4.11 4.12 4.13
+ocp	S:2023.08	4.11 4.12 4.13
+ocp	S:2023.09	4.12 4.13
+ocp	L:2023.10	4.12 4.13 4.14
+ocp	S:2023.11	4.12 4.13 4.14
+ocp	S:2023.12	4.12 4.13 4.14
+ocp	S:2024.01	4.12 4.13 4.14
+ocp	S:2024.02	4.13 4.14
+ocp	L:2024.03	4.13 4.14 4.15
+ocp	S:2024.04	4.13 4.14 4.15
+ocp	S:2024.05	4.14 4.15
+ocp	S:2024.06	4.14 4.15
+ocp	S:2024.07	4.14 4.15
+ocp	S:2024.08	4.14 4.15
+ocp	L:2024.09	4.15 4.16
+ocp	S:2024.10	4.15 4.16
+ocp	S:2024.11	4.15 4.16
+ocp	S:2024.12	4.15 4.16 4.17
+ocp	S:2025.01	4.15 4.16 4.17
+ocp	S:2025.02	4.16 4.17
+ocp	L:2025.03	4.16 4.17 4.18
+ocp	S:2025.04	4.16 4.17 4.18
+ocp	S:2025.05	4.17 4.18
+ocp	S:2025.06	4.17 4.18
+ocp	S:2025.07	4.17 4.18
+ocp	S:2025.08	4.17 4.18 4.19
+ocp	L:2025.09	4.18 4.19 4.20
+ocp	S:2025.10	4.18 4.19 4.20
+ocp	S:2025.11	4.18 4.19 4.20
+ocp	S:2025.12	4.18 4.19 4.20
+ocp	S:2026.01	4.18 4.19 4.20
+ocp	S:2026.02	4.19 4.20
+ocp	L:2026.03	4.19 4.20 4.21 4.22
+ocp	S:2026.04	4.19 4.20 4.21
+ocp	S:2026.05	4.20 4.21 4.22
+ocp	S:2026.06	4.20 4.21 4.22
+ocp	S:2026.07	4.20 4.21 4.22
+ocp	S:2026.08	4.20 4.21 4.22
+ocp	L:2026.09	4.21 4.22
+ocp	S:2026.10	4.21 4.22
+ocp	S:2026.11	4.21 4.22
+kust	S:2022.09	3.7.0
+kust	L:2022.09	3.7.0
+kust	S:2022.10	3.7.0
+kust	S:2022.11	3.7.0
+kust	S:2022.12	3.7.0
+kust	S:2023.01	3.7.0
+kust	S:2023.02	4.5.7
+kust	S:2023.03	5.0.0
+kust	L:2023.03	5.0.0
+kust	S:2023.04	5.0.0
+kust	S:2023.05	5.0.0
+kust	S:2023.06	5.0.3
+kust	S:2023.07	5.0.3
+kust	S:2023.08	5.0.3
+kust	S:2023.09	5.0.3
+kust	S:2023.10	5.0.3
+kust	L:2023.10	5.0.3
+kust	S:2023.11	5.0.3
+kust	S:2023.12	5.1.1
+kust	S:2024.01	5.1.1
+kust	S:2024.02	5.1.1
+kust	S:2024.03	5.4.3
+kust	L:2024.03	5.4.3
+kust	S:2024.04	5.1.1
+kust	S:2024.05	5.3.0
+kust	S:2024.06	5.3.0
+kust	S:2024.07	5.3.0
+kust	S:2024.08	5.3.0
+kust	S:2024.09	5.4.3
+kust	L:2024.09	5.4.3
+kust	S:2024.10	5.4.3
+kust	S:2024.11	5.4.3
+kust	S:2024.12	5.4.3
+kust	S:2025.01	5.4.3
+kust	S:2025.02	5.4.3
+kust	S:2025.03	5.4.3
+kust	L:2025.03	5.4.3
+kust	S:2025.04	5.4.3
+kust	S:2025.05	5.4.3
+kust	S:2025.06	5.4.3
+kust	S:2025.07	5.4.3
+kust	S:2025.08	5.4.3
+kust	S:2025.09	5.4.3
+kust	L:2025.09	5.4.3
+kust	S:2025.10	5.4.3
+kust	S:2025.11	5.4.3
+kust	S:2025.12	5.4.3
+kust	S:2026.01	5.4.3
+kust	S:2026.02	5.4.3
+kust	S:2026.03	5.4.3 5.8.3
+kust	L:2026.03	5.4.3 5.8.3
+kust	S:2026.04	5.4.3
+kust	S:2026.05	5.4.3
+kust	S:2026.06	5.4.3
+kust	S:2026.07	5.4.3 5.8.3
+kust	S:2026.08	5.4.3 5.8.3
+kust	S:2026.09	5.8.1 5.8.3
+kust	L:2026.09	5.8.1 5.8.3
+kust	S:2026.10	5.8.1 5.8.3
+kust	S:2026.11	5.8.3
+refgone	2022.09	sas-bases/overlays/network/ingress
+refgone	2022.09	sas-bases/overlays/sas-text-parsing
+refgone	2022.09	sas-bases/overlays/sas-text-sentiment
+refgone	2022.09	sas-bases/overlays/sas-text-topics
+refgone	2023.03	sas-bases/overlays/crunchydata
+refgone	2023.03	sas-bases/overlays/crunchydata_pgadmin
+refgone	2023.03	sas-bases/overlays/internal-postgres
+refgone	2023.03	sas-bases/overlays/internal-postgres/cdspostgres
+refgone	2023.03	sas-bases/overlays/internal-postgres/crunchydata
+refgone	2023.03	sas-bases/overlays/internal-postgres/platform-postgres
+refgone	2023.03	sas-bases/overlays/internal-postgres/postgres-cluster-update
+refgone	2023.03	sas-bases/overlays/internal-postgres/v1-crd
+refgone	2023.03	sas-bases/overlays/internal-postgres/v1beta1-crd
+refgone	2023.03	sas-bases/overlays/internal-postgres/with-crunchydata-v1beta1-crd
+refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-backup-agent
+refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-consul-agent
+refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-server-common
+refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-server-shared
+refgone	2024.11	sas-bases/overlays/multi-tenant/sas-programming-environment
+refgone	2025.10	sas-bases/overlays/oracle
+refgone	2025.12	sas-bases/overlays/oracle/external-oracle
+refgone	2025.12	sas-bases/overlays/sas-workload-orchestrator
+refgone	2026.08	sas-bases/components/crunchydata/internal-platform-airflow
+exgone	2022.09	sas-bases/examples/disable-seeding/transformers.yaml	
+exgone	2022.09	sas-bases/examples/redis/redis-modify-memory.yaml	examples/redis/operator/redis-disable-persistence.yaml examples/redis/operator/redis-modify-cluster-replicas.yaml examples/redis/operator/redis-modify-server-config.yaml (+2 more)
+exgone	2022.09	sas-bases/examples/sas-connect-spawner/enable-spawned-servers/enable-spawned-servers.yaml	
+exgone	2022.09	sas-bases/examples/sas-esp-operator/ESPConfig/espconfig-env-variables.yaml	examples/sas-esp-operator/espconfig/espconfig-env-variables.yaml examples/sas-esp-operator/espconfig/espconfig-properties.yaml
+exgone	2022.09	sas-bases/examples/sas-esp-operator/ESPConfig/espconfig-properties.yaml	examples/sas-esp-operator/espconfig/espconfig-env-variables.yaml examples/sas-esp-operator/espconfig/espconfig-properties.yaml
+exgone	2023.03	sas-bases/examples/configure-postgres/internal/pgo-client/resources.yaml	
+exgone	2023.03	sas-bases/examples/crunchydata/crunchydata-metrics/disable-collect.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	2023.03	sas-bases/examples/crunchydata/crunchydata-metrics/disable-pgbadger.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	2023.03	sas-bases/examples/crunchydata/openshift/pgo-backrest-scc.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	2023.03	sas-bases/examples/crunchydata/openshift/pgo-scc.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	2023.03	sas-bases/examples/postgres/configure/cloud-sql-proxy.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/configure/external-cdspostgres.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/configure/external-postgres.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspatroni-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspatroni-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspghba-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspghba-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspostgres-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspostgres-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-patroni-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-patroni-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-pghba-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-pghba-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-postgres-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-postgres-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/pod-resource-limits-settings/postgres-pods-resource-limits-settings-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/replicas/postgres-replicas-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/storage/postgres-storage-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/postgres/upgrade/pgtask-rmdata.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	2023.03	sas-bases/examples/sas-many-task-computing/casuser/casuser.yaml	
+exgone	2023.03	sas-bases/examples/sas-many-task-computing/storage.yaml	
+exgone	2023.03	sas-bases/examples/sas-risk-alm/storage.yaml	
+exgone	2023.03	sas-bases/examples/sas-risk-etl/oobseeding/oobseeding.yaml	
+exgone	2023.03	sas-bases/examples/sas-tenant-job/tenant-offboard-job-generate-name-transformer.yaml	examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml
+exgone	2023.03	sas-bases/examples/sas-tenant-job/tenant-onboard-job-generate-name-transformer.yaml	examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml
+exgone	2023.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/prepJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml (+4 more)
+exgone	2023.09	sas-bases/examples/sas-model-repository/python/python-transformer.yaml	examples/sas-model-repository/restore/restore-transformer.yaml
+exgone	2023.09	sas-bases/examples/sas-risk-cirrus-core/resources/core_transform.yaml	
+exgone	2023.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/setuserns.yaml	
+exgone	2023.12	sas-bases/examples/backup/configure/sas-scan-job-modify-resources-transformer.yaml	
+exgone	2023.12	sas-bases/examples/backup/sas-scan-job-template.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkit-client-certs.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkit-daemon-certs.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkitd.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/podtemplate.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/sa.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/setuserns.yaml	
+exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/storage.yaml	
+exgone	2024.01	sas-bases/examples/data-agent-server-tenant/single-tenant-cronjob-rbac-transformer.yaml	examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml
+exgone	2024.01	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-colocated-rbac-transformer.yaml	examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml
+exgone	2024.02	sas-bases/examples/azure/blob/configmaps.yaml	
+exgone	2024.02	sas-bases/examples/azure/blob/secrets.yaml	
+exgone	2024.02	sas-bases/examples/azure/blob/transformers.yaml	
+exgone	2024.03	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources-mt.yaml	
+exgone	2024.04	sas-bases/examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml	
+exgone	2024.04	sas-bases/examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml	
+exgone	2024.07	sas-bases/examples/backup/configure/sas-backup-copy-job-modify-resources-transformer.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
+exgone	2024.07	sas-bases/examples/backup/sas-backup-copy-job.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
+exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-disable-patch-transformer.yaml	
+exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-disable.yaml	
+exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-enable.yaml	
+exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-disable.yaml	
+exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-enable.yaml	
+exgone	2024.09	sas-bases/examples/security/container-security/update-fsgroup.yaml	examples/security/container-security/configmap-inputs.yaml
+exgone	2024.11	sas-bases/examples/multi-tenant/sas-programming-environment/podtemplates-add-volume-subpath.yaml	
+exgone	2024.11	sas-bases/examples/multi-tenant/sasdefault.yaml	
+exgone	2024.11	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources.yaml	examples/sas-event-stream-processing-studio-app/storage/esp-storage-size-transformer.yaml
+exgone	2024.11	sas-bases/examples/sas-tenant-job/kustomization-offboard.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/kustomization-onboard.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-job-service-account-role.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-offboard-job-tls-transformer.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-offboard-job.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-onboard-job-tls-transformer.yaml	
+exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-onboard-job.yaml	
+exgone	2024.12	sas-bases/examples/redis/operator/redis-disable-persistence.yaml	
+exgone	2024.12	sas-bases/examples/redis/operator/redis-modify-cluster-replicas.yaml	
+exgone	2024.12	sas-bases/examples/redis/operator/redis-modify-server-config.yaml	
+exgone	2024.12	sas-bases/examples/redis/operator/redis-modify-storage.yaml	
+exgone	2025.02	sas-bases/examples/sas-risk-cirrus-alm/resources/alm_transform.yaml	examples/sas-risk-cirrus-alm/configuration.env
+exgone	2025.02	sas-bases/examples/sas-risk-cirrus-mrm/resources/mrm_transform.yaml	examples/sas-risk-cirrus-mrm/configuration.env
+exgone	2025.02	sas-bases/examples/sas-risk-cirrus-rcc/resources/core_transform.yaml	examples/sas-risk-cirrus-rcc/configuration.env
+exgone	2025.02	sas-bases/examples/sas-risk-cirrus-rfm/resources/rfm_transform.yaml	examples/sas-risk-cirrus-rfm/configuration.env
+exgone	2025.02	sas-bases/examples/sas-risk-cirrus-rm/resources/rm_transform.yaml	examples/sas-risk-cirrus-rm/configuration.env
+exgone	2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml	
+exgone	2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml	
+exgone	2025.03	sas-bases/examples/crunchydata/pgo4upgrade/pgtask-rmdata.yaml	
+exgone	2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-sa.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-storage.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/updateJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	2025.06	sas-bases/examples/backup/sas-adhoc-backup-job-template.yaml	
+exgone	2025.06	sas-bases/examples/backup/sas-scheduled-backup-job-template.yaml	
+exgone	2025.08	sas-bases/examples/data-quality/storageclass/storage-class-transformer.yaml	examples/data-quality/storagesize/configuration.env
+exgone	2025.08	sas-bases/examples/kerberos/http/configmaps.yaml	examples/kerberos/http/configuration.env
+exgone	2025.08	sas-bases/examples/kerberos/http/secrets.yaml	examples/kerberos/http/configuration.env
+exgone	2025.09	sas-bases/examples/sas-cirrus-watchlist-screening/resources/generators.yaml	
+exgone	2025.09	sas-bases/examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml	
+exgone	2025.09	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml	
+exgone	2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/sa.yaml	
+exgone	2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/storage.yaml	
+exgone	2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/updateJobtemplate.yaml	
+exgone	2025.09	sas-bases/examples/sas-model-publish/git/storage.yaml	examples/sas-model-publish/git/configuration.env
+exgone	2025.09	sas-bases/examples/sas-model-publish/kaniko/podtemplate.yaml	examples/sas-model-publish/git/configuration.env
+exgone	2025.09	sas-bases/examples/sas-model-publish/kaniko/sa.yaml	examples/sas-model-publish/git/configuration.env
+exgone	2025.09	sas-bases/examples/sas-model-publish/kaniko/storage.yaml	examples/sas-model-publish/git/configuration.env
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml	
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml	
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml	
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-job-template.yaml	
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/sa.yaml	
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/storage.yaml	
+exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml	
+exgone	2025.10	sas-bases/examples/sas-risk-cirrus-krm/resources/krm_transform.yaml	examples/sas-risk-cirrus-krm/resources/configuration.env
+exgone	2025.12	sas-bases/examples/configure-elasticsearch/internal/topology/single-node-topology.yaml	examples/configure-elasticsearch/internal/topology/update-heapsize-single-nodeset.yaml
+exgone	2025.12	sas-bases/examples/sas-detection/container-configuration-secure.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/container-configuration.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/detection-engine-deployment.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/ingress-setup-insecure.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/ingress-setup-passthrough-tls.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/ingress-setup-secure.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/openshift-route-passthrough-mtls.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/openshift-route.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-detection/roles-and-rolebinding.yaml	examples/sas-detection/configuration.env
+exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-daemonset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-host-user-defined-resources-script-storage.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-statefulset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-backup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-common-backup-data-storage-class-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-common-backup-data-storage-size-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-all-sources-change-default-schedule.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-incr-job-change-default-schedule.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-job-change-default-backup-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	2026.02	sas-bases/examples/migration/configure/sas-migration-job-modify-resources-transformer.yaml	
+exgone	2026.02	sas-bases/examples/restore/configure/sas-restore-job-modify-resources-transformer.yaml	examples/restore/sas-restore-config.env
+exgone	2026.02	sas-bases/examples/sas-rfc-solution-workloads/install/tls-certificates.yaml	examples/sas-rfc-solution-workloads/install/envoy.yaml examples/sas-rfc-solution-workloads/install/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/fullstack-mtls-cert-manager-config.yaml
+exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/alert-gen-bdsl.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-admin-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-async-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-rt-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/deployment.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/envoy.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/frontdoor-mtls-cert-manager-config.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/fullstack-mtls-cert-manager-config.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/image-pull-secrets.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/messaging-secret-patch.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/namespace.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/rbac.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime-secrets.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/settings.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
+exgone	2026.06	sas-bases/examples/gateway-configuration/httproute-target-gateway-listener-input-configmap-generator.yaml	examples/gateway-configuration/httproute-configuration-inputs.yaml examples/gateway-configuration/listenerset.yaml
+exgone	2026.06	sas-bases/examples/sas-rfc-solution-workloads/install/main/namespace.yaml	
+exgone	2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
+exgone	2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-payments-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
+exgone	2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
+exgone	2026.09	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml
+exgone	2026.09	sas-bases/examples/sas-watch-config/sample/rws-security/rws-add-custom-ca-base.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml
+exgone	2026.11	sas-bases/examples/cas/configure/cas-enable-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+exgone	2026.11	sas-bases/examples/cas/configure/cas-enable-default-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+pycfg	default.cflags	1	-fPIC
+pycfg	default.configure_opts	1	--enable-optimizations
+pycfg	default.pip_install_nobinary	1	Prophet sas_kernel
+pycfg	default.pip_install_packages	1	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy
+pycfg	default.python_signature	1	https://www.python.org/ftp/python/3.8.11/Python-3.8.11.tgz.asc
+pycfg	default.python_signer	1	https://keybase.io/ambv/pgp_keys.asc
+pycfg	default.python_tarball	1	https://www.python.org/ftp/python/3.8.11/Python-3.8.11.tgz
+pycfg	default_py.cflags	3,10,12-46,48-61	-fPIC
+pycfg	default_py.configure_opts	3,10,12-46,48-61	--enable-optimizations
+pycfg	default_py.pip_extra_url	33-46,48-61	none
+pycfg	default_py.pip_index_url	33-46,48-61	none
+pycfg	default_py.pip_install_nobinary	3	Prophet sas_kernel
+pycfg	default_py.pip_install_opts	10,12-28,30	--force-reinstall
+pycfg	default_py.pip_install_opts	29,31-46,48-61	--upgrade
+pycfg	default_py.pip_install_packages	43-46,48-49	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations numpy==1.26.4
+pycfg	default_py.pip_install_packages	50	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations numpy==1.26.4 pandas==2.3.3
+pycfg	default_py.pip_install_packages	51-55	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations pandas==2.3.3 numpy==1.26.4
+pycfg	default_py.pip_install_packages	56-61	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations pandas==2.3.3 numpy==2.4.6
+pycfg	default_py.pip_install_packages	15-26	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations==0.16.8
+pycfg	default_py.pip_install_packages	3	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim
+pycfg	default_py.pip_install_packages	10,12	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib sas-ipc-queue great-expectations==0.15.49
+pycfg	default_py.pip_install_packages	13	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib sas-ipc-queue great-expectations==0.16.8
+pycfg	default_py.pip_install_packages	14	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2==3.5.12 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib sas-ipc-queue great-expectations==0.16.8
+pycfg	default_py.pip_install_packages	37-42	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy==1.10 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations
+pycfg	default_py.pip_install_packages	29-36	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy==1.10 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations pydantic
+pycfg	default_py.pip_install_packages	27	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy==1.10 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations==0.16.8
+pycfg	default_py.pip_install_packages	28	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy==1.10 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations==0.16.8 pydantic
+pycfg	default_py.pip_local_packages	36-46,48-49	false
+pycfg	default_py.pip_local_packages	50-61	true
+pycfg	default_py.pip_r_packages	17-46,48-61	rpy2
+pycfg	default_py.pip_r_packages	15-16	rpy2==3.5.12
+pycfg	default_py.pip_r_profile	16-46,48-61	default_r
+pycfg	default_py.python_signature	27-31	https://www.python.org/ftp/python/3.10.14/Python-3.10.14.tgz.asc
+pycfg	default_py.python_signature	32-46	https://www.python.org/ftp/python/3.11.10/Python-3.11.10.tgz.asc
+pycfg	default_py.python_signature	48-61	https://www.python.org/ftp/python/3.12.12/Python-3.12.12.tgz.asc
+pycfg	default_py.python_signature	3	https://www.python.org/ftp/python/3.8.13/Python-3.8.13.tgz.asc
+pycfg	default_py.python_signature	10	https://www.python.org/ftp/python/3.8.15/Python-3.8.15.tgz.asc
+pycfg	default_py.python_signature	12	https://www.python.org/ftp/python/3.8.16/Python-3.8.16.tgz.asc
+pycfg	default_py.python_signature	13-26	https://www.python.org/ftp/python/3.9.16/Python-3.9.16.tgz.asc
+pycfg	default_py.python_signer	48-61	https://github.com/Yhg1s.gpg
+pycfg	default_py.python_signer	3,10,12-26	https://keybase.io/ambv/pgp_keys.asc
+pycfg	default_py.python_signer	27-46	https://keybase.io/pablogsal/pgp_keys.asc
+pycfg	default_py.python_tarball	27-31	https://www.python.org/ftp/python/3.10.14/Python-3.10.14.tgz
+pycfg	default_py.python_tarball	32-46	https://www.python.org/ftp/python/3.11.10/Python-3.11.10.tgz
+pycfg	default_py.python_tarball	48-61	https://www.python.org/ftp/python/3.12.12/Python-3.12.12.tgz
+pycfg	default_py.python_tarball	3	https://www.python.org/ftp/python/3.8.13/Python-3.8.13.tgz
+pycfg	default_py.python_tarball	10	https://www.python.org/ftp/python/3.8.15/Python-3.8.15.tgz
+pycfg	default_py.python_tarball	12	https://www.python.org/ftp/python/3.8.16/Python-3.8.16.tgz
+pycfg	default_py.python_tarball	13-26	https://www.python.org/ftp/python/3.9.16/Python-3.9.16.tgz
+pycfg	default_r.cflags	3,10,12-46,48-61	-fPIC
+pycfg	default_r.configure_opts	3	--enable-memory-profiling --enable-R-shlib --with-blas --with-lapack --with-readline=no --with-x=no
+pycfg	default_r.configure_opts	10,12-46	--enable-memory-profiling --enable-R-shlib --with-blas --with-lapack --with-readline=no --with-x=no --enable-BLAS-shlib
+pycfg	default_r.configure_opts	48-61	--enable-memory-profiling --enable-R-shlib --with-lapack=-llapack64 --with-blas=-lblas64 --with-readline=no --with-x=no --enable-BLAS-shlib
+pycfg	default_r.local_packages	57-61	false
+pycfg	default_r.local_packages	56	true
+pycfg	default_r.packages	50-53	R6 dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger knitr haven svglite plotly
+pycfg	default_r.packages	54-61	R6 dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger knitr haven svglite plotly gt
+pycfg	default_r.packages	3,10,12-35	dplyr jsonlite httr tidyverse randomForest xgboost forecast
+pycfg	default_r.packages	36-46,48-49	dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger
+pycfg	default_r.pkg_repos	20-46,48-61	https://cran.rstudio.com/ http://cran.rstudio.com/ https://cloud.r-project.org/ http://cloud.r-project.org/
+pycfg	default_r.r_tarball	3,10	https://cloud.r-project.org/src/base/R-4/R-4.2.2.tar.gz
+pycfg	default_r.r_tarball	12-26	https://cloud.r-project.org/src/base/R-4/R-4.2.3.tar.gz
+pycfg	default_r.r_tarball	27-46	https://cloud.r-project.org/src/base/R-4/R-4.3.3.tar.gz
+pycfg	default_r.r_tarball	48-61	https://cloud.r-project.org/src/base/R-4/R-4.4.3.tar.gz
+pycfg	global.dry_run	20-46,48-61	false
+pycfg	global.enabled	1,3,10,12-46,48-61	false
+pycfg	global.http_proxy	30-46,48-61	none
+pycfg	global.https_proxy	30-46,48-61	none
+pycfg	global.profiles	1	default
+pycfg	global.pvc	1,3,10,12-46,48-61	/opt/sas/viya/home/sas-pyconfig
+pycfg	global.python_enabled	3,10,12-46,48-61	false
+pycfg	global.python_profiles	3,10,12-46,48-61	default_py
+pycfg	global.r_enabled	3,10,12-46,48-61	false
+pycfg	global.r_profiles	3,10,12-46,48-61	default_r
+note	2022.09	B	CAS Configuration Change
+note	2022.09	B	Changes for cert-manager in kustomization.yaml
+note	2022.09	B	Changes to Cross-Origin Resource Sharing Configuration
+note	2022.09	B	Configuration File Changes
+note	2022.09	B	Configure Internal Instances of PostgreSQL
+note	2022.09	B	Connect Workload Class Changes
+note	2022.09	B	Default Certificate Generator Change
+note	2022.09	B	Delete espserver before the Update
+note	2022.09	B	Directory Name Change
+note	2022.09	B	Kubernetes Server-Side Apply
+note	2022.09	B	Reduce Required Memory for SAS Conversation Designer
+note	2022.09	B	Removal: $deploy/sas-bases/overlays/network/ingress Directory
+note	2022.09	B	Remove Redis Objects
+note	2022.09	B	Replace YAML File for SAS Configurator for Open Source
+note	2022.09	B	SAS Configurator for Open Source Upgrade
+note	2022.09	B	Same-Site Transformer Change
+note	2022.09	B	Scale Down Consul Before Update
+note	2022.09	B	Update the SAS Viya Platform Deployment Operator
+note	2022.09	B	Updates to cachelocator and cacheserver Services
+note	2022.09	A	Required PostgreSQL Configuration
+note	2022.09	A	Update CAS Servers
+note	2022.09	A	Verify pgBackRest Backup Schedule
+note	2022.10	B	CAS Configuration Change
+note	2022.10	B	CAS and seccomp Mode Changes
+note	2022.10	B	Changes in GID and UID Management for Identities Microservice
+note	2022.10	B	Configuration File Changes
+note	2022.10	B	Delete espserver before the Update
+note	2022.10	B	General Update Considerations
+note	2022.10	B	Remove Redis Objects
+note	2022.10	B	SAS Configurator for Open Source Upgrade
+note	2022.10	B	Support for Updates to Red Hat OpenShift Deployments with Crunchy Data 4
+note	2022.10	B	Update the mirror.yaml File
+note	2022.10	B	Update to Crunchy Data 5 for External Instances of PostgreSQL
+note	2022.10	B	Update to Crunchy Data 5 for Internal Instances of PostgreSQL
+note	2022.10	B	Updates to cachelocator and cacheserver Services
+note	2022.10	A	Finish Upgrading Crunchy Data
+note	2022.10	A	Update CAS Servers
+note	2022.11	B	Add CDS PostgreSQL to SAS Dynamic Actuarial Modeling
+note	2022.11	B	Add CDS PostgreSQL to SAS Model Risk Management
+note	2022.11	B	Delete espserver before the Update
+note	2022.11	B	Required PersistentVolumeClaim with RWX Permissions
+note	2022.11	B	SAS Configurator for Open Source Configuration Change
+note	2022.11	A	Remove cachelocator and cacheserver PVCs
+note	2022.11	A	Update CAS Servers
+note	2022.12	B	Delete espserver before the Update
+note	2022.12	B	Required PersistentVolumeClaim with RWX Permissions
+note	2022.12	B	Update Warning
+note	2022.12	A	Remove cachelocator and cacheserver PVCs
+note	2022.12	A	Update CAS Servers
+note	2023.01	B	Add CDS PostgreSQL to SAS Risk Engine
+note	2023.01	B	Delete espserver before the Update
+note	2023.01	B	Delete sas-risk-samples Job
+note	2023.01	B	Required PersistentVolumeClaim with RWX Permissions
+note	2023.01	A	Remove cachelocator and cacheserver PVCs
+note	2023.01	A	Update CAS Servers
+note	2023.02	B	Delete espserver before the Update
+note	2023.02	B	Modified change-viya-volume-storage-class.yaml File
+note	2023.02	A	Update CAS Servers
+note	2023.03	B	Add CDS PostgreSQL to SAS Dynamic Actuarial Modeling
+note	2023.03	B	Add CDS PostgreSQL to SAS Model Risk Management
+note	2023.03	B	Add CDS PostgreSQL to SAS Risk Engine
+note	2023.03	B	CAS and seccomp Mode Changes
+note	2023.03	B	Changes in GID and UID Management for Identities Microservice
+note	2023.03	B	Configuration File Changes
+note	2023.03	B	Delete espserver before the Update
+note	2023.03	B	Delete sas-risk-samples Job
+note	2023.03	B	Modified change-viya-volume-storage-class.yaml File
+note	2023.03	B	Required PersistentVolumeClaim with RWX Permissions
+note	2023.03	B	Revised SAS Configurator for Open Source Transformer
+note	2023.03	B	SAS Configurator for Open Source Configuration Change
+note	2023.03	B	SAS Viya Platform Deployment Operator Requires an Update
+note	2023.03	B	Update Transformer File
+note	2023.03	B	Update Warning
+note	2023.03	B	Update the mirror.yaml File
+note	2023.03	B	Update to Crunchy Data 5 for External Instances of PostgreSQL
+note	2023.03	B	Update to Crunchy Data 5 for Internal Instances of PostgreSQL
+note	2023.03	B	Updates to cachelocator and cacheserver Services
+note	2023.03	A	Finish Upgrading Crunchy Data
+note	2023.03	A	Remove cachelocator and cacheserver PVCs
+note	2023.03	A	Update CAS Servers
+note	2023.04	B	Avoid Updating to Version 2023.04
+note	2023.04	B	Delete espserver before the Update
+note	2023.04	B	Modified change-viya-volume-storage-class.yaml File
+note	2023.04	B	Revised SAS Configurator for Open Source Transformer
+note	2023.04	B	Update Transformer File
+note	2023.04	A	Update CAS Servers
+note	2023.05	B	Delete espserver before the Update
+note	2023.05	B	Revised SAS Configurator for Open Source Transformer
+note	2023.05	A	Update CAS Servers
+note	2023.06	B	Delete espserver before the Update
+note	2023.06	B	Revised SAS Configurator for Open Source Transformer
+note	2023.06	B	Update Transformer File
+note	2023.06	A	Update CAS Servers
+note	2023.07	B	Delete espserver before the Update
+note	2023.07	B	Revised SAS Configurator for Open Source Transformer
+note	2023.07	B	SAS Risk Modeling Requires a Git Repository
+note	2023.07	A	Update CAS Servers
+note	2023.08	B	Delete espserver before the Update
+note	2023.08	B	Revised SAS Configurator for Open Source Transformer
+note	2023.08	B	SAS Risk Modeling Requires a Git Repository
+note	2023.08	B	SAS Workload Orchestrator Included in Deployment by Default
+note	2023.08	A	Update CAS Servers
+note	2023.09	B	Configuration for Workflow Service Tasks
+note	2023.09	B	Configure qpStartupOptions for SAS Environment Manager
+note	2023.09	B	Delete espserver before the Update
+note	2023.09	B	SAS Risk Modeling Requires a Git Repository
+note	2023.09	A	Crunchy Data seccompProfile Patch
+note	2023.09	A	Update CAS Servers
+note	2023.10	B	Configuration for Workflow Service Tasks
+note	2023.10	B	Configure qpStartupOptions for SAS Environment Manager
+note	2023.10	B	Delete espserver before the Update
+note	2023.10	B	Modified change-viya-volume-storage-class.yaml File
+note	2023.10	B	New File Required for OpenShift Container Registry
+note	2023.10	B	Remove Transformer from kustomization yaml File
+note	2023.10	B	Revised SAS Configurator for Open Source Transformer
+note	2023.10	B	SAS Risk Modeling Requires a Git Repository
+note	2023.10	B	SAS Workload Orchestrator Included in Deployment by Default
+note	2023.10	B	Update Transformer File
+note	2023.10	B	Updated Security Resource File
+note	2023.10	A	Crunchy Data seccompProfile Patch
+note	2023.10	A	Delete Crunchy Data Operator Upgrade Deployment
+note	2023.10	A	Update CAS Servers
+note	2023.11	B	Configure qpStartupOptions for SAS Environment Manager
+note	2023.11	B	Delete espserver before the Update
+note	2023.11	B	Remove Transformer from kustomization yaml File
+note	2023.11	A	Crunchy Data seccompProfile Patch
+note	2023.11	A	Delete Crunchy Data Operator Upgrade Deployment
+note	2023.11	A	Update CAS Servers
+note	2023.12	B	Change to SingleStore Cluster Definition
+note	2023.12	B	Delete espserver before the Update
+note	2023.12	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
+note	2023.12	A	Crunchy Data seccompProfile Patch
+note	2023.12	A	Update CAS Servers
+note	2024.01	B	Delete espserver before the Update
+note	2024.01	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
+note	2024.01	A	Crunchy Data seccompProfile Patch
+note	2024.01	A	Update CAS Servers
+note	2024.02	B	Changes to Client Requirements
+note	2024.02	B	Delete espserver before the Update
+note	2024.02	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
+note	2024.02	B	Scale Down Pods Before Update
+note	2024.02	A	Crunchy Data seccompProfile Patch
+note	2024.02	A	Remove Row-Level Bypass Privileges
+note	2024.02	A	Scale Up Pods After Update
+note	2024.02	A	Update CAS Servers
+note	2024.03	B	Change to SingleStore Cluster Definition
+note	2024.03	B	Changes to Client Requirements
+note	2024.03	B	Configure qpStartupOptions for SAS Environment Manager
+note	2024.03	B	Delete espserver before the Update
+note	2024.03	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
+note	2024.03	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices
+note	2024.03	B	Remove Transformer from kustomization yaml File
+note	2024.03	B	Required Ingress Controller Configuration
+note	2024.03	B	Required Transformer for SAS Event Stream Manager
+note	2024.03	B	Required Transformer for SAS Event Stream Processing Studio
+note	2024.03	B	Save espserver Resources
+note	2024.03	B	Scale Down Pods Before Update
+note	2024.03	B	Support for Apache Airflow
+note	2024.03	A	Crunchy Data seccompProfile Patch
+note	2024.03	A	Delete Crunchy Data Operator Upgrade Deployment
+note	2024.03	A	Remove Row-Level Bypass Privileges
+note	2024.03	A	Restore Projects After Update
+note	2024.03	A	Scale Up Pods After Update
+note	2024.03	A	Update CAS Servers
+note	2024.04	C	Pods Removed
+note	2024.04	B	Delete espserver before the Update
+note	2024.04	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
+note	2024.04	B	SAS Configurator for Open Source Requires SCC for OpenShift
+note	2024.04	B	Save espserver Resources
+note	2024.04	A	Crunchy Data seccompProfile Patch
+note	2024.04	A	Restore Projects After Update
+note	2024.04	A	Update CAS Servers
+note	2024.05	C	Kubernetes Requirements
+note	2024.05	C	Kustomize Requirement
+note	2024.05	C	Pod Changes
+note	2024.05	B	Delete espserver before the Update
+note	2024.05	B	Revised acl_transform.yaml File
+note	2024.05	B	Revised alm_transform.yaml File
+note	2024.05	B	Revised core_transform.yaml File
+note	2024.05	B	Revised ecl_transform.yaml File
+note	2024.05	B	Revised icm_transform.yaml File
+note	2024.05	B	Revised mrm_transform.yaml File
+note	2024.05	B	Revised pcpricing_transform.yaml File
+note	2024.05	B	Revised rfm_transform.yaml File
+note	2024.05	B	Revised rm_transform.yaml File
+note	2024.05	B	Revised st_transform.yaml File
+note	2024.05	B	Save espserver Resources
+note	2024.05	A	Crunchy Data seccompProfile Patch
+note	2024.05	A	New Functionality for SAS Anti-Money Laundering
+note	2024.05	A	Restore Projects After Update
+note	2024.05	A	Update CAS Servers
+note	2024.06	C	Pod Changes
+note	2024.06	B	Delete espserver before the Update
+note	2024.06	B	Revised rcm_transform.yaml File
+note	2024.06	B	Save espserver Resources
+note	2024.06	A	Restore Projects After Update
+note	2024.06	A	Update CAS Servers
+note	2024.07	C	Pod Changes
+note	2024.07	B	Delete espserver before the Update
+note	2024.07	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices
+note	2024.07	B	Revised kafka_configuration_patch.yaml File
+note	2024.07	B	SAS Workload Orchestrator Configuration File Location Change
+note	2024.07	B	Save espserver Resources
+note	2024.07	A	Restore Projects after Update
+note	2024.07	A	Update CAS Servers
+note	2024.08	C	Ingress Controller Required Configuration
+note	2024.08	C	Pod Changes
+note	2024.08	B	Delete espserver Before the Update
+note	2024.08	B	Required Ingress Controller Configuration
+note	2024.08	B	Save espserver Resources
+note	2024.08	A	Restore Projects After Update
+note	2024.08	A	Update CAS Servers
+note	2024.09	C	Changes to Kubernetes Requirements
+note	2024.09	C	Kustomize Requirement
+note	2024.09	C	Pod Changes
+note	2024.09	B	Delete espserver Before the Update
+note	2024.09	B	File Used to Identify fsGroup Has Changed
+note	2024.09	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
+note	2024.09	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices
+note	2024.09	B	Required Ingress Controller Configuration
+note	2024.09	B	Revised acl_transform.yaml File
+note	2024.09	B	Revised alm_transform.yaml File
+note	2024.09	B	Revised core_transform.yaml File
+note	2024.09	B	Revised ecl_transform.yaml File
+note	2024.09	B	Revised icm_transform.yaml File
+note	2024.09	B	Revised kafka_configuration_patch.yaml File
+note	2024.09	B	Revised mrm_transform.yaml File
+note	2024.09	B	Revised pcpricing_transform.yaml File
+note	2024.09	B	Revised rcm_transform.yaml File
+note	2024.09	B	Revised rfm_transform.yaml File
+note	2024.09	B	Revised rm_transform.yaml File
+note	2024.09	B	Revised st_transform.yaml File
+note	2024.09	B	SAS Configurator for Open Source Requires SCC for OpenShift
+note	2024.09	B	SAS Workload Orchestrator Configuration File Location Change
+note	2024.09	B	Save espserver Resources
+note	2024.09	B	Upgrade to PostgreSQL 16
+note	2024.09	A	Guest Access
+note	2024.09	A	New Functionality for SAS Anti-Money Laundering
+note	2024.09	A	PostgreSQL 16 Post-Upgrade Processing
+note	2024.09	A	Restore Projects After Update
+note	2024.09	A	Update CAS Servers
+note	2024.10	C	Ingress Controller Required Configuration
+note	2024.10	C	Kustomize Requirement
+note	2024.10	C	Pod Changes
+note	2024.10	C	SAS Configurator for Open Source Support for Python 3.11
+note	2024.10	B	Delete espserver Before the Update
+note	2024.10	B	Required Ingress Controller Configuration
+note	2024.10	B	Revised SAS Configurator for Open Source Transformer
+note	2024.10	B	Save espserver Resources
+note	2024.10	B	Updated Configuration File
+note	2024.10	A	Guest Access
+note	2024.10	A	Restore Projects After Update
+note	2024.10	A	Update CAS Servers
+note	2024.11	C	Ingress Controller Required Configuration
+note	2024.11	C	Pod Changes
+note	2024.11	B	Change to CAS Backing Store Enablement
+note	2024.11	B	Delete espserver Before the Update
+note	2024.11	B	Ensure RabbitMQ Feature Flags Are Enabled
+note	2024.11	B	PVC Changes
+note	2024.11	B	Required Ingress Controller Configuration
+note	2024.11	B	Save espserver Resources
+note	2024.11	A	Guest Access
+note	2024.11	A	Restore Projects After Update
+note	2024.11	A	Update CAS Servers
+note	2024.12	C	Ingress Controller Required Configuration
+note	2024.12	C	OpenShift Support
+note	2024.12	C	Pod Changes
+note	2024.12	C	Time-to-Live Value for Kubernetes Jobs
+note	2024.12	B	Delete espserver Before the Update
+note	2024.12	B	Red Hat OpenShift and Root Routes
+note	2024.12	B	Required Ingress Controller Configuration
+note	2024.12	B	Save espserver Resources
+note	2024.12	A	Guest Access
+note	2024.12	A	Restore Projects After Update
+note	2024.12	A	Update CAS Servers
+note	2025.01	C	Update Procedure for SAS with SingleStore
+note	2025.01	B	Delete espserver Before the Update
+note	2025.01	B	Save espserver Resources
+note	2025.01	B	Updated Storage Class Transformer
+note	2025.01	A	Restore Projects After Update
+note	2025.01	A	Update CAS Servers
+note	2025.02	C	Calico CNI Support
+note	2025.02	C	Changes to Kubernetes Requirements
+note	2025.02	C	Ingress Requirements
+note	2025.02	C	Pod Changes
+note	2025.02	B	Delete espserver Before the Update
+note	2025.02	B	Enable Risk Cirrus Objects Features
+note	2025.02	B	SAS Allowance for Credit Loss Configuration Changes
+note	2025.02	B	SAS Asset and Liability Management Configuration Changes
+note	2025.02	B	SAS Dynamic Actuarial Modeling Configuration Changes
+note	2025.02	B	SAS Expected Credit Loss Configuration Changes
+note	2025.02	B	SAS Insurance Capital Management Configuration Changes
+note	2025.02	B	SAS Insurance Contract Valuation Foundation Configuration Changes
+note	2025.02	B	SAS Integrated Regulatory Reporting Configuration Changes
+note	2025.02	B	SAS Model Risk Management Configuration Changes
+note	2025.02	B	SAS Regulatory Capital Management Configuration Changes
+note	2025.02	B	SAS Risk Cirrus Core Configuration Changes
+note	2025.02	B	SAS Risk Factor Manager Configuration Changes
+note	2025.02	B	SAS Risk Modeling Configuration Changes
+note	2025.02	B	SAS Stress Testing Configuration Changes
+note	2025.02	B	Save espserver Resources
+note	2025.02	B	Updated Storage Class Transformer
+note	2025.02	A	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server
+note	2025.02	A	Multiple Configuration Definitions for SAML Identity Providers
+note	2025.02	A	Restore Projects After Update
+note	2025.02	A	Update CAS Servers
+note	2025.03	C	Ingress Requirements
+note	2025.03	C	SAS with SingleStore
+note	2025.03	B	Change to CAS Backing Store Enablement
+note	2025.03	B	Delete espserver Before the Update
+note	2025.03	B	Enable Risk Cirrus Objects Features
+note	2025.03	B	Ensure RabbitMQ Feature Flags Are Enabled
+note	2025.03	B	Impala ODBC Driver Client Change
+note	2025.03	B	PVC Changes
+note	2025.03	B	Red Hat OpenShift and Root Routes
+note	2025.03	B	Required Ingress Controller Configuration
+note	2025.03	B	Revised Overlay Requires Revision to Base kustomization.yaml File
+note	2025.03	B	Revised SAS Configurator for Open Source Transformer
+note	2025.03	B	SAS Allowance for Credit Loss Configuration Changes
+note	2025.03	B	SAS Asset and Liability Management Configuration Changes
+note	2025.03	B	SAS Dynamic Actuarial Modeling Configuration Changes
+note	2025.03	B	SAS Expected Credit Loss Configuration Changes
+note	2025.03	B	SAS Insurance Capital Management Configuration Changes
+note	2025.03	B	SAS Insurance Contract Valuation Foundation Configuration Changes
+note	2025.03	B	SAS Integrated Regulatory Reporting Configuration Changes
+note	2025.03	B	SAS Model Risk Management Configuration Changes
+note	2025.03	B	SAS Regulatory Capital Management Configuration Changes
+note	2025.03	B	SAS Risk Cirrus Core Configuration Changes
+note	2025.03	B	SAS Risk Factor Manager Configuration Changes
+note	2025.03	B	SAS Risk Modeling Configuration Changes
+note	2025.03	B	SAS Stress Testing Configuration Changes
+note	2025.03	B	Save espserver Resources
+note	2025.03	B	Update Configuration for SAS Servers Using Kerberos on OpenShift
+note	2025.03	B	Updated Configuration File
+note	2025.03	B	Updated Storage Class Transformer
+note	2025.03	A	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server
+note	2025.03	A	Guest Access
+note	2025.03	A	Multiple Configuration Definitions for SAML Identity Providers
+note	2025.03	A	Multiple OIDC Configurations with Same Issuer Property
+note	2025.03	A	Restore Projects After Update
+note	2025.03	A	Revise JREOPTION for Updated JDBC Data Connector
+note	2025.03	A	Update CAS Servers
+note	2025.04	C	Ingress Requirements
+note	2025.04	B	Changes for Launcher Service Transformers
+note	2025.04	B	Revised Configuration YAML File
+note	2025.04	B	Update Configuration for SAS Servers Using Kerberos on OpenShift
+note	2025.04	B	Updated Storage Class Transformer
+note	2025.04	A	Guest Access
+note	2025.04	A	Multiple Configuration Definitions for SAML Identity Providers
+note	2025.04	A	Multiple OIDC Configurations with Same Issuer Property
+note	2025.04	A	Update CAS Servers
+note	2025.05	C	Calico CNI Support
+note	2025.05	C	Ingress Requirements
+note	2025.05	C	Kubernetes Requirements
+note	2025.05	B	Updated Storage Class Transformer
+note	2025.05	A	Multiple OIDC Configurations with Same Issuer Property
+note	2025.05	A	Update CAS Servers
+note	2025.06	C	Ingress Requirements
+note	2025.06	C	Pod Changes
+note	2025.06	B	BuildKit Replaces Kaniko as Default for Container Images
+note	2025.06	B	Revised ASTORES Transformer File
+note	2025.06	B	Revised Time-Sensitive Configuration Files
+note	2025.06	B	Updated CAS Host Launch Configuration Files
+note	2025.06	B	Updated Storage Class Transformer
+note	2025.06	A	Continue to Use Kaniko for Container Images
+note	2025.06	A	Multiple OIDC Configurations with Same Issuer Property
+note	2025.06	A	Restart the Daemon Buildkit Pod
+note	2025.06	A	Update CAS Servers
+note	2025.07	C	Ingress Requirements
+note	2025.07	C	Pod Changes
+note	2025.07	B	BuildKit Replaces Kaniko as Default for Container Images
+note	2025.07	B	Revised ASTORES Transformer File
+note	2025.07	B	Revised Configuration File
+note	2025.07	B	Revised Time-Sensitive Configuration Files
+note	2025.07	A	Continue to Use Kaniko for Container Images
+note	2025.07	A	Restart the Daemon Buildkit Pod
+note	2025.07	A	Update CAS Servers
+note	2025.08	C	Ingress Requirements
+note	2025.08	C	Pod Changes
+note	2025.08	B	BuildKit Replaces Kaniko as Default for Container Images
+note	2025.08	B	JAVAOBJ Added to LOCKDOWN Default Blocked List
+note	2025.08	B	New Configuration File Format
+note	2025.08	B	Revised SAS Configurator for Open Source Transformer
+note	2025.08	B	Updated Configuration Transformer File
+note	2025.08	A	Continue to Use Kaniko for Container Images
+note	2025.08	A	Update CAS Servers
+note	2025.09	C	Calico CNI Support
+note	2025.09	C	Configuration File Revision and Reformatting
+note	2025.09	C	Ingress Requirements
+note	2025.09	C	Kubernetes Requirements
+note	2025.09	C	Pod Changes
+note	2025.09	C	Revised Configuration Files for Model Publish Service
+note	2025.09	B	Changes for Launcher Service Transformers
+note	2025.09	B	JAVAOBJ Added to LOCKDOWN Default Blocked List
+note	2025.09	B	Kaniko No Longer Available for Container Images
+note	2025.09	B	New Configuration File Format
+note	2025.09	B	Removal of Support for Kaniko
+note	2025.09	B	Remove Kaniko References
+note	2025.09	B	Revised ASTORES Transformer File
+note	2025.09	B	Revised Configuration File
+note	2025.09	B	Revised Configuration YAML File
+note	2025.09	B	Revised SAS Configurator for Open Source Transformer
+note	2025.09	B	Revised Time-Sensitive Configuration Files
+note	2025.09	B	Update Configuration for SAS Servers Using Kerberos on OpenShift
+note	2025.09	B	Updated CAS Host Launch Configuration Files
+note	2025.09	B	Updated Configuration Transformer File
+note	2025.09	B	Updated Storage Class Transformer
+note	2025.09	A	Guest Access
+note	2025.09	A	Restart the Daemon Buildkit Pod
+note	2025.09	A	Update CAS Servers
+note	2025.10	C	Pod Changes
+note	2025.10	C	Revised Configuration Files for SAS Risk Cirrus KRM Service
+note	2025.10	C	Upgraded Source Base Image
+note	2025.10	B	New Configuration File Format
+note	2025.10	B	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service
+note	2025.10	A	Update CAS Servers
+note	2025.11	C	Requirements for External Language Integration
+note	2025.11	C	Revised Configuration Files for SAS Detection Architecture
+note	2025.11	B	BuildKit Adding Default Restrictions for Sizing
+note	2025.11	B	New Configuration File Format
+note	2025.11	B	SSH Authentication with Git Requires New File
+note	2025.11	A	Update CAS Servers
+note	2025.12	C	Ingress Controller
+note	2025.12	C	New Architecture for SAS Workload Orchestrator
+note	2025.12	C	Pod Changes
+note	2025.12	B	New Architecture for SAS Workload Orchestrator
+note	2025.12	B	Revised SAS Configurator for Open Source Transformer
+note	2025.12	B	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift
+note	2025.12	A	Update CAS Servers
+note	2026.01	C	Ingress Controller
+note	2026.01	C	Pod Changes
+note	2026.01	B	Revised SAS Configurator for Open Source Transformer
+note	2026.01	A	Update CAS Servers
+note	2026.02	C	Ingress Controller
+note	2026.02	C	Kubernetes Requirements
+note	2026.02	C	Pod Change
+note	2026.02	C	Revised Configuration Files for Backup and Restore
+note	2026.02	B	New Configuration File Format for Backup and Restore
+note	2026.02	B	Revised SAS Configurator for Open Source Transformer
+note	2026.02	A	Update CAS Servers
+note	2026.03	C	Ingress Controller
+note	2026.03	C	Internal OpenSearch
+note	2026.03	C	Red Hat OpenShift Support
+note	2026.03	B	BuildKit Adding Default Restrictions for Sizing
+note	2026.03	B	New Architecture for SAS Workload Orchestrator
+note	2026.03	B	New Configuration File Format
+note	2026.03	B	New Configuration File Format for Backup and Restore
+note	2026.03	B	New PROC R Requires Revisions to Resource File
+note	2026.03	B	Reorganized Directory Structure
+note	2026.03	B	Revised SAS Configurator for Open Source Transformer
+note	2026.03	B	Revised odbc.ini File
+note	2026.03	B	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service
+note	2026.03	B	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift
+note	2026.03	B	SSH Authentication with Git Requires New File
+note	2026.03	B	Upgrade to OpenSearch 3.x
+note	2026.03	A	OpenSearch 3 Post-Upgrade Validation
+note	2026.03	A	Removal of System Table Storage for Context Records Replication
+note	2026.03	A	Update CAS Servers
+note	2026.04	C	SAS In-Database Technologies for Azure Synapse Analytics
+note	2026.04	B	Password Properties Moved to Secrets
+note	2026.04	A	Update CAS Servers
+note	2026.05	C	CAS REST API Authentication
+note	2026.05	C	Calico CNI Support
+note	2026.05	C	Ingress Controller Requirements
+note	2026.05	C	Kubernetes Requirements
+note	2026.05	C	Red Hat OpenShift Support
+note	2026.05	A	CAS REST API Authentication
+note	2026.05	A	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate
+note	2026.05	A	Update CAS Servers
+note	2026.06	C	Pod Change
+note	2026.06	C	PostgreSQL Support (External PostgreSQL Only)
+note	2026.06	B	Revised odbc.ini File
+note	2026.06	A	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server
+note	2026.06	A	Update CAS Servers
+note	2026.07	C	Pod Changes
+note	2026.07	B	Removal of Support for Process Orchestration and Its Internal Apache Airflow
+note	2026.07	B	Revised SAS Configurator for Open Source Transformer
+note	2026.07	B	Revised odbc.ini File
+note	2026.07	A	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts
+note	2026.07	A	Update CAS Servers
+note	2026.08	B	Apply and Bind New Security Context Constraint
+note	2026.08	B	Fast Execution Resource Management Infrastructure Changes
+note	2026.08	B	Revised odbc.ini File
+note	2026.08	A	Update CAS Servers
+note	2026.09	C	Ingress Controller Requirements
+note	2026.09	C	Kubernetes Requirements
+note	2026.09	C	Kustomize Requirement
+note	2026.09	C	Red Hat OpenShift Support
+note	2026.09	C	SAS Infrastructure Data Server and SAS Common Data Store
+note	2026.09	B	Amazon Web Services and FIPS
+note	2026.09	B	Apply and Bind New Security Context Constraint
+note	2026.09	B	CAS Backing Store Now the Default
+note	2026.09	B	Ensure OpenSearch Successfully Upgraded to 3.x
+note	2026.09	B	Fast Execution Resource Management Infrastructure Changes
+note	2026.09	B	Password Properties Moved to Secrets
+note	2026.09	B	Removal of Support for Process Orchestration and Its Internal Apache Airflow
+note	2026.09	B	Revised Container Security Transformer File
+note	2026.09	B	Revised SAS Configurator for Open Source Transformer
+note	2026.09	B	Revised database-transformer.yaml File
+note	2026.09	B	Revised odbc.ini File
+note	2026.09	B	Upgrade to PostgreSQL 17
+note	2026.09	A	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server
+note	2026.09	A	CAS REST API Authentication
+note	2026.09	A	OpenSearch 3 Post-Upgrade Validation
+note	2026.09	A	PostgreSQL 17 Post-Upgrade Processing
+note	2026.09	A	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts
+note	2026.09	A	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate
+note	2026.09	A	Update CAS Servers
+note	2026.10	B	Amazon Web Services and FIPS
+note	2026.10	B	CAS Backing Store Now the Default
+note	2026.10	B	Revised Container Security Transformer File
+note	2026.10	B	SAS Clinical Data Transformation Deployment Location
+note	2026.10	A	Update CAS Servers
+note	2026.11	C	Authorization Rules Are Required for Custom Applications
+note	2026.11	C	Cluster Ingress
+note	2026.11	C	Credentials Service and Kubernetes Secret Management
+note	2026.11	C	Kustomize Requirement
+note	2026.11	B	Add SAS Vault Server to an Existing SAS Viya Deployment
+note	2026.11	B	Amazon Web Services and FIPS
+note	2026.11	B	CAS Backing Store Now the Default
+note	2026.11	B	SAS Migration Management Deployed By Default
+note	2026.11	A	Update CAS Servers
+path	stable	3
+path	lts	1
+nginxmin	2025.02	1.9.6
+nginxmin	2025.05	1.10.1
+nginxmin	2025.09	1.12.1
+nginxmin	2026.05	1.14.0
+nginxbad	2025.03	2025.07	1.13.0
+nginxretired	2025.12
+contourmin	2026.02	1.31.0
+contourmin	2026.05	1.32.0
+contourmin	2026.09	1.33.0
+pod	2024.04	*	sas-text-concepts	-
+pod	2024.04	*	sas-drive	-
+pod	2024.05	*	sas-activities	sas-content
+pod	2024.05	*	sas-report-operations	sas-visual-analytics
+pod	2024.05	*	sas-category-execution-provider	sas-text-analytics-execution
+pod	2024.05	*	sas-concept-execution-provider	sas-text-analytics-execution
+pod	2024.05	*	sas-parse-execution-provider	sas-text-analytics-execution
+pod	2024.05	*	sas-sentiment-execution-provider	sas-text-analytics-execution
+pod	2024.05	*	sas-topic-execution-provider	sas-text-analytics-execution
+pod	2024.06	*	sas-business-rules-services	sas-business-rules, sas-reference-data
+pod	2024.06	*	sas-decisions-definitions	sas-decisions, sas-treatment-definitions
+pod	2024.06	*	sas-forecasting-comparison	sas-forecasting
+pod	2024.06	*	sas-forecasting-exploration	sas-forecasting
+pod	2024.06	*	sas-forecasting-gateway	sas-forecasting
+pod	2024.06	*	sas-forecasting-pipelines	sas-forecasting
+pod	2024.07	*	sas-templates	sas-collaboration
+pod	2024.07	*	sas-report-renderer	sas-report-renderers
+pod	2024.07	*	sas-workflow	sas-workflow-engine
+pod	2024.07	*	sas-workflow-definition-history	sas-workflow-history
+pod	2024.07	*	sas-documents	sas-text-analytics-data
+pod	2024.07	*	sas-terms-management	sas-text-analytics-data
+pod	2024.07	*	sas-topic-management	sas-text-analytics-data
+pod	2024.07	*	sas-event-stream-processing-streamviewer-app	-
+pod	2024.08	*	sas-category-taxonomy	sas-text-analytics-taxonomies
+pod	2024.08	*	sas-concept-taxonomy	sas-text-analytics-taxonomies
+pod	2024.08	*	sas-folders	sas-file-store
+pod	2024.08	*	sas-types	sas-file-store
+pod	2024.08	*	sas-geo-enrichment	sas-geography
+pod	2024.09	*	sas-forecasting-data-definitions	sas-forecasting
+pod	2024.09	*	sas-forecasting-filters	sas-forecasting
+pod	2024.09	*	sas-forecasting-events	sas-forecasting
+pod	2024.09	*	sas-forecasting-models	sas-forecasting
+pod	2024.09	*	sas-forecasting-overrides	sas-forecasting
+pod	2024.10	*	sas-visual-analytics-administration	sas-visual-analytics-app
+pod	2024.11	*	sas-links	sas-visual-analytics-app
+pod	2024.12	StatefulSet	sas-redis-server-0	sas-redis-server
+pod	2024.12	StatefulSet	sas-redis-server-1	sas-redis-server
+pod	2024.12	StatefulSet	sas-redis-server-2	sas-redis-server
+pod	2025.02	*	sas-business-rules	sas-decisions-framework
+pod	2025.02	*	sas-reference-data	sas-decisions-framework
+pod	2025.02	*	sas-config-reconciler	sas-configuration
+pod	2025.06	*	sas-model-management	sas-model-manager
+pod	2025.06	*	sas-model-repository	sas-model-manager
+pod	2025.07	*	sas-feature-flags	sas-configuration
+pod	2025.07	*	sas-redis-operator	-
+pod	2025.08	*	sas-data-mining-models	sas-data-mining-project-resources
+pod	2025.09	*	sas-decisions	sas-decisions-framework
+pod	2025.09	*	sas-data-plans	- (SAS Data Studio retired)
+pod	2025.09	*	sas-data-studio-app	- (SAS Data Studio retired)
+pod	2025.09	*	sas-discovery-services	- (SAS Data Studio retired)
+pod	2025.09	*	sas-transformations	- (SAS Data Studio retired)
+pod	2025.10	*	sas-decisions-runtime-builder	sas-model-publish
+pod	2025.10	*	buildkitd	sas-buildkitd
+pod	2025.12	DaemonSet	sas-workload-orchestrator	sas-workload-orchestrator-server
+pod	2026.01	*	sas-studio-development	sas-data-flows
+pod	2026.02	*	sas-device-management	-
+pod	2026.06	*	sas-drive-app	-
+pod	2026.07	*	sas-process-orchestration	- (Process Orchestration removed)
+pod	2026.07	*	sas-airflow*	- (Process Orchestration removed)
+GKI_RULES
 }
 # begin kviya functions
 function environmentDetails {
@@ -1054,6 +4376,10 @@ function environmentDetails {
     deploymentCm=($($KUBECTLCMD get cm -n $ARGNAMESPACE -o custom-columns=CREATED:.metadata.creationTimestamp,NAME:.metadata.name 2> /dev/null | grep ' sas-deployment-metadata-' | sort -k1 -t ' ' -r | awk '{print $2}'))
     viyaCadence=$($KUBECTLCMD -n $ARGNAMESPACE get cm ${deploymentCm[0]} -o jsonpath='{.data.SAS_CADENCE_DISPLAY_NAME}' 2> /dev/null)
     viyaRelease=$($KUBECTLCMD -n $ARGNAMESPACE get cm ${deploymentCm[0]} -o jsonpath='{.data.SAS_CADENCE_RELEASE}' 2> /dev/null)
+    # Support level, updates and reconcile (SASDeployment status, or the end of Standard Support estimated from the release)
+    viyaCadenceId=$($KUBECTLCMD -n $ARGNAMESPACE get cm ${deploymentCm[0]} -o jsonpath='{.data.SAS_CADENCE_NAME}{" "}{.data.SAS_CADENCE_VERSION}' 2> /dev/null | LC_ALL=C awk "$ucAwkRel"'{ print relid($1, $2) }')
+    viyaSupport=$(ucSasDeploymentStatus $ARGNAMESPACE | ucSupportStatus "$viyaCadenceId" "${ucToday:-$(date -u +%Y-%m-%d)}" "$(tr ' ' '\n' <<< "$serverVersion" | LC_ALL=C awk -F . '/^v[0-9]/ { sub(/^v/, ""); print $1 "." $2 }' | sort -u | tr '\n' ' ' | sed 's/ $//')" \
+        "$(awk -F . 'NF > 1 { print $1 "." $2 }' <<< "$ocpVersion")")
     if [[ ${#deploymentCm[@]} -gt 1 ]]; then
         viyaVersion="$viyaCadence (Release $viyaRelease) WARNING: Multiple sas-deployment-metadata ConfigMap exist. The information was captured from ${deploymentCm[0]}"
     else
@@ -1143,12 +4469,45 @@ function environmentDetails {
     if [[ ${#licenseSecret[@]} -gt 1 ]]; then
         viyaExpiration="$viyaExpiration (WARNING: Multiple sas-license Secret exist. The information was captured from ${licenseSecret[0]})"
     fi
-    # PostgreSQL
-    viyaPostgreSQL=$($KUBECTLCMD -n $ARGNAMESPACE get dataserver sas-platform-postgres -o jsonpath={.spec.registrations[0].host} 2> /dev/null)
-    if [[ $viyaPostgreSQL == 'sas-crunchy-platform-postgres-primary' ]]; then
-        viyaPostgreSQL='Internal Crunchy Data'
+    # SAS Infrastructure Data Server (DataServer CRs: sas-platform-*, sas-cds-* and sas-system-*, which is non-production as of 2026.11)
+    # Internal Crunchy Data PostgreSQL has no annotations, external PostgreSQL has 'database-server-location: external'
+    # and Oracle (2026.09+) also has 'database-server-type: oracle'
+    viyaDataServers=()
+    while IFS='|' read -r dsName dsType dsLocation dsHost dsPort; do
+        if [[ -z $dsName ]]; then continue; fi
+        if [[ -z $dsType ]]; then
+            case $dsName in
+                *-oracle) dsType='oracle' ;;
+                *-postgres) dsType='postgres' ;;
+            esac
+        fi
+        case ${dsType,,} in
+            oracle) dsType='Oracle' ;;
+            postgres|postgresql) dsType='PostgreSQL' ;;
+            '') dsType='Unknown type' ;;
+        esac
+        if [[ ${dsLocation,,} == 'external' ]]; then
+            dsLocation="External ($dsHost:$dsPort)"
+        elif [[ -z $dsLocation && $dsHost == sas-crunchy-* ]]; then
+            dsLocation='Internal Crunchy Data'
+            if [[ $hasCrunchyDataCRD == v[0-9]* ]]; then dsLocation="$dsLocation ($hasCrunchyDataCRD)"; fi
+        elif [[ -z $dsLocation ]]; then
+            dsLocation="External ($dsHost:$dsPort)"
+        else
+            dsLocation="$dsLocation ($dsHost:$dsPort)"
+        fi
+        case $dsName in
+            sas-platform-*) dsRole='1|Platform Database:' ;;
+            sas-system-*) dsRole='3|System Database:' ;;
+            sas-cds-*) dsRole='2|CDS Database:' ;;
+            *) dsRole="4|Database ($dsName):" ;;
+        esac
+        viyaDataServers+=("$dsRole|$dsType - $dsLocation")
+    done < <($KUBECTLCMD -n $ARGNAMESPACE get dataservers -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.annotations.sas\.com/database-server-type}{"|"}{.metadata.annotations.sas\.com/database-server-location}{"|"}{.spec.registrations[0].host}{"|"}{.spec.registrations[0].port}{"\n"}{end}' 2> /dev/null)
+    if [[ ${#viyaDataServers[@]} -gt 0 ]]; then
+        readarray -t viyaDataServers < <(printf '%s\n' "${viyaDataServers[@]}" | sort -t '|' -k1,1 -k2,2)
     else
-        viyaPostgreSQL="$viyaPostgreSQL (External)"
+        viyaDataServers=('1|Platform Database:|Not found')
     fi
     # CAS
     casMode=$($KUBECTLCMD -n $ARGNAMESPACE get casdeployment default -o jsonpath='{.spec.workers}' 2> /dev/null)
@@ -1270,11 +4629,17 @@ function environmentDetails {
         if [ $[ ${#scNames[$scIndex]} + 2 ] -gt ${scVarLen[0]} ]; then
             scVarLen[0]=$[ ${#scNames[$scIndex]} + 2 ]
         fi
-        scProvisioner[$scIndex]=$($KUBECTLCMD get sc ${scNames[$scIndex]} -o jsonpath='{.provisioner}')
+        # One lookup per storage class; one referenced by a PVC that doesn't exist is reported as NOT FOUND
+        if scData=$($KUBECTLCMD get sc "${scNames[$scIndex]}" -o jsonpath='{.provisioner}{"\t"}{.parameters}' 2>> "$logfile"); then
+            scProvisioner[scIndex]="${scData%%$'\t'*}"
+            scParameters[scIndex]="${scData#*$'\t'}"
+        else
+            scProvisioner[scIndex]='STORAGE CLASS NOT FOUND'
+            scParameters[scIndex]=''
+        fi
         if [ $[ ${#scProvisioner[$scIndex]} + 2 ] -gt ${scVarLen[1]} ]; then
             scVarLen[1]=$[ ${#scProvisioner[$scIndex]} + 2 ]
         fi
-        scParameters[$scIndex]=$($KUBECTLCMD get sc ${scNames[$scIndex]} -o jsonpath='{.parameters}')
     done
     # Print Report
     echo -e "\nKubernetes Cluster"
@@ -1298,13 +4663,19 @@ function environmentDetails {
         printf "%-25s %-s\n" 'Operator Mode:' "$operatorMode"
     fi
     printf "%-25s %-s\n" 'Version:' "$viyaVersion"
+    while IFS=$'\t' read -r label text; do
+        [[ -n "$text" ]] && printf "%-25s %-s\n" "${label:+$label:}" "$text"
+    done <<< "$viyaSupport"
     printf "%-25s %-s\n" 'Order:' "$viyaOrder"
     printf "%-25s %-s\n" 'Site Number:' "$viyaSiteNum"
     printf "%-25s %-s\n" 'License Expires:' "$viyaExpiration"
     printf "%-25s %-s\n" 'CAS Mode:' "$casMode"
     printf "%-25s %-s\n" 'CAS Disk Cache:' "$casCacheVolumeTypes"
     printf "%-25s %-s\n" 'SAS Work:' "sas-batch: $batchWorkVolumeType   sas-compute: $computeWorkVolumeType   sas-connect: $connectWorkVolumeType"
-    printf "%-25s %-s\n" 'PostgreSQL Database:' "$viyaPostgreSQL"
+    for dataServer in "${viyaDataServers[@]}"; do
+        dataServer="${dataServer#*|}"
+        printf "%-25s %-s\n" "${dataServer%%|*}" "${dataServer#*|}"
+    done
     printf "%-25s %-s\n" 'TLS Mode:' "$tlsMode"
     printf "%-25s %-s\n" 'Certificate Generator:' "$viyaCertGenerator"
     printf "%-25s %-s\n" 'Ingress Controller:' "$ingressController"
@@ -2324,7 +5695,8 @@ function getNamespaceData() {
                 createTask "$KUBECTLCMD -n $namespace get $($KUBECTLCMD get cm -n $namespace -o name 2>> $logfile | grep sas-deployment-metadata) -o jsonpath='VERSION {.data.SAS_CADENCE_DISPLAY_NAME}   RELEASE {.data.SAS_CADENCE_RELEASE}'" "$TEMPDIR/versions/${namespace}_cadence.txt"
 
                 echo "    - Getting license information" | tee -a $logfile
-                createTask "$KUBECTLCMD -n $namespace get $($KUBECTLCMD get secret -n $namespace -o name 2>> $logfile | grep sas-license) -o jsonpath='{.data.SAS_LICENSE}' | base64 -d 2>> $logfile | cut -d '.' -f2 | base64 -d" "$TEMPDIR/versions/${namespace}_license.txt"
+                # The license is a JSON Web Token: its content (2nd part) is base64url without padding
+                createTask "$KUBECTLCMD -n $namespace get $($KUBECTLCMD get secret -n $namespace -o name 2>> $logfile | grep sas-license) -o jsonpath='{.data.SAS_LICENSE}' | base64 -d 2>> $logfile | cut -d '.' -f2 | tr '_-' '/+' | awk '{ while (length(\$0) % 4) \$0 = \$0 \"=\"; print }' | base64 -d" "$TEMPDIR/versions/${namespace}_license.txt"
 
                 # Capture ingress certificate
                 echo "    - Getting ingress certificate information" | tee -a $logfile
@@ -2483,6 +5855,7 @@ function getNamespaceData() {
                     if [[ $? -ne 0 ]]; then 
                         cat $TEMPDIR/kubernetes/$namespace/describe/$object.txt >> $logfile
                     else
+                        ucPrepareCluster $namespace
                         removeSensitiveData $TEMPDIR/kubernetes/$namespace/describe/$object.txt
                     fi
                 else 
@@ -2499,6 +5872,7 @@ function getNamespaceData() {
                         cat $TEMPDIR/kubernetes/$namespace/yaml/$object.yaml >> $logfile
                         echo -n '' > $TEMPDIR/kubernetes/$namespace/yaml/$object.yaml
                     else
+                        ucPrepareCluster $namespace
                         removeSensitiveData $TEMPDIR/kubernetes/$namespace/yaml/$object.yaml
                     fi
                 elif [[ $object == 'secrets' ]]; then
@@ -2520,6 +5894,7 @@ function getNamespaceData() {
                         cat $TEMPDIR/kubernetes/$namespace/json/$object.json >> $logfile
                         echo -n '' > $TEMPDIR/kubernetes/$namespace/json/$object.json
                     else
+                        ucPrepareCluster $namespace
                         removeSensitiveData $TEMPDIR/kubernetes/$namespace/json/$object.json
                     fi
                 elif [[ $object == 'secrets' ]]; then
@@ -2566,7 +5941,7 @@ function generateKviyaReport() {
         if [[ ! -f $TEMPDIR/.get-k8s-info/sendToCase.out ]]; then
             cp $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/environmentDetails.out $TEMPDIR/.get-k8s-info/sendToCase.out
         else
-            grep -A30 '^Viya Environment$' $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/environmentDetails.out >> $TEMPDIR/.get-k8s-info/sendToCase.out
+            sed -n '/^Viya Environment$/,$p' $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/environmentDetails.out >> $TEMPDIR/.get-k8s-info/sendToCase.out
         fi
         # Generate kviya report
         echo "DEBUG: Generating kviya report for namespace $namespace" >> $logfile
@@ -2718,9 +6093,58 @@ function jumpBoxMetrics () {
     top -bn 1 -w 512 | awk 'NF==0 {exit} 1' >> $TEMPDIR/.get-k8s-info/jumpBoxMetrics.txt
     echo -e '\n' >> $TEMPDIR/.get-k8s-info/jumpBoxMetrics.txt
 }
+# Deployment assets: collected, checked and redacted by a background job (started after the task manager) while the
+# cluster information is collected. Its messages go to the log only.
+function collectDeploymentAssets {
+    echo "  - Collecting deployment assets" >> $logfile
+    mkdir $TEMPDIR/assets 2>> $logfile
+    cd $DEPLOYPATH 2>> $logfile
+    # Files to collect: see isCollectedAssetPath
+    find . \( -path "*/.get-k8s-info.tmp.*" -o -path "*sas-bases*" \) -prune -o ! -type d -printf '%y\t%p\n' 2>> $logfile | \
+        while IFS=$'\t' read -r assetType assetPath; do
+            if isCollectedAssetPath "$assetPath" "$assetType"; then printf '%s\n' "$assetPath"; fi
+        done | tar -cf "$TEMPDIR/assets/assets.tar" --no-recursion -T - 2>> $logfile
+    tar xf "$TEMPDIR/assets/assets.tar" --directory "$TEMPDIR/assets" 2>> $logfile
+    rm -rf "$TEMPDIR/assets/assets.tar" 2>> $logfile
+    # tar keeps the permissions from $deploy: the copies must be writable to be redacted (and removed at the end)
+    chmod -R u+w "$TEMPDIR/assets" 2>> $logfile
+    # SASDeployment files: extract, check and redact the files of their userContent (before the assets are redacted)
+    ucPrepareAssets
+    assetFiles=()
+    while IFS= read -r -d '' assetPath; do assetFiles+=("$assetPath"); done < <(find "$TEMPDIR/assets" -type f -print0 2>> $logfile)
+    removeSensitiveData "${assetFiles[@]}"
+    # Restore the original modification time of the collected files and directories
+    find "$TEMPDIR/assets" -mindepth 1 -depth ! -type l 2>> $logfile | while IFS= read -r assetPath; do
+        touch -r "./${assetPath#$TEMPDIR/assets/}" "$assetPath" 2>> $logfile
+    done
+    if [[ -d ./sas-bases ]]; then
+        cp -Rp ./sas-bases $TEMPDIR/assets/sas-bases 2>> $logfile
+    fi
+    # Listing of all files from the $deploy directory, with their original modification time, permissions, owner and size
+    {
+        echo -e "Listing of the \$deploy directory: $displayDeployPath\n"
+        {
+            printf 'Modified\tPermissions\tOwner\tSize\tPath\n'
+            find . -path "*/.get-k8s-info.tmp.*" -prune -o \( -type l -printf '%TY-%Tm-%Td %TH:%TM:%TS %Tz\t%M\t%u:%g\t%s\t%p -> %l\n' \) \
+                -o -printf '%TY-%Tm-%Td %TH:%TM:%TS %Tz\t%M\t%u:%g\t%s\t%p\n' 2>> $logfile | LC_ALL=C sort -t $'\t' -k5
+        } | awk -F '\t' '
+            # Drop the fraction of seconds and align the columns
+            { sub(/\.[0-9]+ /, " ", $1); n = NR; for (i = 1; i <= 5; i++) { col[NR, i] = $i; if (i < 5 && length($i) > w[i]) w[i] = length($i) } }
+            END { for (r = 1; r <= n; r++) printf "%-" w[1] "s  %-" w[2] "s  %-" w[3] "s  %" w[4] "s  %s\n", col[r, 1], col[r, 2], col[r, 3], col[r, 4], col[r, 5] }'
+    } > $TEMPDIR/reports/deployment-assets-listing.txt
+}
 tput civis
 tput rmam
-TEMPDIR=$(mktemp -d --tmpdir=$OUTPATH -t .get-k8s-info.tmp.XXXXXXXXXX 2> /dev/null)
+# Use the system temporary directory ($TMPDIR or /tmp). Fall back to the output path if that fails.
+TEMPDIR=$(mktemp -d --tmpdir="${TMPDIR:-/tmp}" .get-k8s-info.tmp.XXXXXXXXXX 2> /dev/null)
+if [[ -z $TEMPDIR ]]; then
+    TEMPDIR=$(mktemp -d --tmpdir="$OUTPATH" .get-k8s-info.tmp.XXXXXXXXXX 2> /dev/null)
+fi
+if [[ -z $TEMPDIR ]]; then
+    echo "ERROR: Unable to create a temporary directory in '${TMPDIR:-/tmp}' or '$displayOutPath'." | tee -a $logfile
+    cleanUp 1
+fi
+echo "TEMPDIR: $TEMPDIR" >> $logfile
 mkdir -p $TEMPDIR/.get-k8s-info/workers $TEMPDIR/.get-k8s-info/taskmanager $TEMPDIR/reports $TEMPDIR/versions
 echo $BASHPID > $TEMPDIR/.get-k8s-info/pid
 
@@ -2731,6 +6155,16 @@ echo "get-k8s-info workers: $WORKERS" >> $TEMPDIR/.get-k8s-info/jumpBoxMetrics.t
 # Launch workers ($$ is used instead of $BASHPID because it is not re-expanded by the forked child process)
 taskManager $WORKERS $$ &
 taskManagerPid=$!
+
+# Deployment assets in the background
+assetsPid=''
+if [ "$DEPLOYPATH" != 'unavailable' ]; then
+    echo "  - Collecting deployment assets in the background" | tee -a $logfile
+    ucInit
+    collectDeploymentAssets > /dev/null 2>> $logfile &
+    assetsPid=$!
+    echo "$assetsPid" > $TEMPDIR/.get-k8s-info/assets.pid
+fi
 
 echo -e "\nINFO: Capturing environment information...\n" | tee -a $logfile
 
@@ -2827,7 +6261,7 @@ if [ ${#sasoperatorns[@]} -gt 0 ]; then
         createTask "$KUBECTLCMD -n $SASOPERATOR_NS get deploy -l 'app.kubernetes.io/name=sas-deployment-operator' -o jsonpath='{.items[0].spec.template.spec.containers[].image}'" "$TEMPDIR/versions/${SASOPERATOR_NS}_sas-deployment-operator-version.txt"
     done
     if type docker > /dev/null 2>&1; then
-        docker image ls 2>> $logfile | grep $(docker image ls 2>> $logfile | grep '^sas-orchestration' | awk '{print $3}') > $TEMPDIR/versions/sas-orchestration-docker-image-version.txt 2>> $logfile
+        sasOrchestrationImages > $TEMPDIR/versions/sas-orchestration-docker-image-version.txt 2>> $logfile
     fi
 fi
 
@@ -2944,29 +6378,23 @@ fi
 echo "  - Capturing nodes time information" | tee -a $logfile
 nodesTimeReport
 
-# Collect deployment assets
-if [ "$DEPLOYPATH" != 'unavailable' ]; then
-    echo "  - Collecting deployment assets" | tee -a $logfile
-    mkdir $TEMPDIR/assets 2>> $logfile
-    cd $DEPLOYPATH 2>> $logfile
-    find . \( -path "./.get-k8s-info.tmp.*" -o -path "*sas-bases*" \) -prune -false -o \( -name "*.yaml" \
-        -o \( -path "*sas-risk*" -type f -name "*.env" \) \
-        -o \( -path "*sas-aml-provisioning-job*" -type f -name "config.properties" \) \
-        -o \( -path "*sas-watch-config*" -type f \( -name "*.properties" -o -name "sas-watchlist-datastore-connection*.json" \) \) \
-        -o \( -path "*sas-detection*" -type f -name "configuration.env" \) \
-        -o \( -path "*sas-rfc-solution-config*" -type f -name "settings.properties" \) \
-        -o \( -path "*sas-rfc-solution-workloads*" -type f -name "settings.properties" \) \
-        \) 2>> $logfile | tar -cf "$TEMPDIR/assets/assets.tar" -T - 2>> $logfile
-    tar xf "$TEMPDIR/assets/assets.tar" --directory "$TEMPDIR/assets" 2>> $logfile
-    rm -rf "$TEMPDIR/assets/assets.tar" 2>> $logfile
-    removeSensitiveData $(find $TEMPDIR/assets -type f)
-    if [[ -d ./sas-bases ]]; then
-        cp -R ./sas-bases $TEMPDIR/assets/sas-bases 2>> $logfile
-    fi
-fi
 
 # Wait for pending tasks
 waitForTasks
+
+# The cluster information collected by the tasks is compared with the deployment assets (section 7)
+# Deployment assets (see collectDeploymentAssets)
+if [[ -n "$assetsPid" ]]; then
+    if kill -0 "$assetsPid" 2> /dev/null; then echo "  - Waiting for the deployment assets..." | tee -a $logfile; fi
+    wait "$assetsPid"
+    rm -f "$TEMPDIR/.get-k8s-info/assets.pid"
+fi
+
+# Checks of the deployment assets and of the SASDeployment custom resources
+assetsValidationReport
+# Update path and what each release on the way changes for this deployment (uses the data of the report above)
+upgradeChecksReport
+rm -rf "$TEMPDIR/.get-k8s-info/usercontent"
 
 # Node Device Throughput Reports
 deviceThroughputReports 2>> $logfile
@@ -2983,9 +6411,9 @@ if [[ -f $TEMPDIR/.get-k8s-info/sendToCase.out ]]; then
     echo '' | tee -a $logfile
     rm $TEMPDIR/.get-k8s-info/sendToCase.out
 fi
-rm -rf "$TEMPDIR/.kviya"
+rm -rf "$TEMPDIR/.kviya" "$TEMPDIR/.get-k8s-info/usercontent" "$TEMPDIR/.get-k8s-info/redacted"
 
-cp $logfile $TEMPDIR/.get-k8s-info
+cp $logfile $TEMPDIR/.get-k8s-info/get-k8s-info.log
 tar -czf "$outputFile" --directory="$TEMPDIR" .
 if [ $? -eq 0 ]; then
     if [ $SASTSDRIVE == 'true' ]; then
