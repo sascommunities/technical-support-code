@@ -79,67 +79,101 @@ libname jobinfo json fileref=body;
 %let exists=%sysfunc(varnum(&dsid,id));
 %let rc=%sysfunc(close(&dsid));
 
-%put exists=&exists;
 %if &exists > 0 %then %do;
 
-/* If we have any jobs in the response, create a table and add the information. */
-proc sql;
-create table jobs as
-  select    a.id,
-            b.state, b.queue, b.submitTime, b.startTime, b.endTime, b.processId, b.executionHost, b.exitCode,
-            c.name, c.user, c.cmd from
-            jobinfo.jobs a, jobinfo.jobs_processinginfo b, jobinfo.jobs_request c where a.ordinal_jobs = b.ordinal_jobs and b.ordinal_jobs = c.ordinal_jobs order by a.id;
-quit;
+  /* If we have any jobs in the response, create a table and add the information. */
+  proc sql;
+  create table jobs as
+    select    a.id,
+              b.state, b.queue, b.submitTime, b.startTime, b.endTime, b.processId, b.executionHost, b.exitCode,
+              c.name, c.user, c.cmd from
+              jobinfo.jobs a, jobinfo.jobs_processinginfo b, jobinfo.jobs_request c where a.ordinal_jobs = b.ordinal_jobs and b.ordinal_jobs = c.ordinal_jobs order by a.id;
+  quit;
 
 %end;
 
 /* If I set an endDate above (meaning I'm chunking my results), loop until it is unset. */
 %do %while ( %symexist(endDate) );
 
-/* Make the startDate the endDate from our last request. */
-%let startDate=&endDate;
+  /* Make the startDate the endDate from our last request. */
+  %let startDate=&endDate;
 
-/* Calculate a new endDate or unset it if this is the last chunk. */
-data _null_;
-  x=intnx('dtday', "&startDate"dt,&chunksize);
-  y=datetime();
-  if x < y then do;
-    call symput("endDate",cats(put(x,e8601dt.),"Z"));
-  end;
-  else do;
-    call symdel("endDate","nowarn");
-  end;
-run;
+  /* Calculate a new endDate or unset it if this is the last chunk. */
+  data _null_;
+    x=intnx('dtday', "&startDate"dt,&chunksize);
+    y=datetime();
+    if x < y then do;
+      call symput("endDate",cats(put(x,e8601dt.),"Z"));
+    end;
+    else do;
+      call symdel("endDate","nowarn");
+    end;
+  run;
 
-/* Call the endpoint either with or without the endDate defined. */
+  /* Call the endpoint either with or without the endDate defined. */
 
-%if %symexist(endDate) %then %do;
+  %if %symexist(endDate) %then %do;
 
-proc http
-  URL="&baseURL/sasgrid/api/jobs?state=ARCHIVED%nrstr(&limit)=&limit%nrstr(&firstEndTime)=&startDate%nrstr(&lastEndTime)=&endDate"
-  out=body
-  headerout=headout
-  headerout_overwrite
-  webusername="&username"
-  webpassword="&pw";
-  headers "Accept"="application/vnd.sas.sasgrid.jobs;version=1;charset=utf-8";
-run;
+    proc http
+      URL="&baseURL/sasgrid/api/jobs?state=ARCHIVED%nrstr(&limit)=&limit%nrstr(&firstEndTime)=&startDate%nrstr(&lastEndTime)=&endDate"
+      out=body
+      headerout=headout
+      headerout_overwrite
+      webusername="&username"
+      webpassword="&pw";
+      headers "Accept"="application/vnd.sas.sasgrid.jobs;version=1;charset=utf-8";
+    run;
+
+  %end;
+
+  %else %do;
+
+    proc http
+      URL="&baseURL/sasgrid/api/jobs?state=ARCHIVED%nrstr(&limit)=&limit%nrstr(&firstEndTime)=&startDate"
+      out=body
+      headerout=headout
+      headerout_overwrite
+      webusername="&username"
+      webpassword="&pw";
+      headers "Accept"="application/vnd.sas.sasgrid.jobs;version=1;charset=utf-8";
+    run;
+
+  %end;
+
+  /* Deassign the jobinfo libname. */
+  libname jobinfo;
+
+  /* Read in the new job info. */
+  libname jobinfo json fileref=body;
+
+  /* See if we have any jobs in the result. */
+  %let dsid=%sysfunc(open(jobinfo.jobs));
+  %let exists=%sysfunc(varnum(&dsid,id));
+  %let rc=%sysfunc(close(&dsid));
+
+  /* If we do, add them into the table. */
+  %if &exists > 0 %then %do;
+    proc sql;
+    insert into jobs
+      select    a.id,
+                b.state, b.queue, b.submitTime, b.startTime, b.endTime, b.processId, b.executionHost, b.exitCode,
+                c.name, c.user, c.cmd from
+                jobinfo.jobs a, jobinfo.jobs_processinginfo b, jobinfo.jobs_request c where a.ordinal_jobs = b.ordinal_jobs and b.ordinal_jobs = c.ordinal_jobs;
+    quit;
+  %end;
 
 %end;
 
-%else %do;
-
-proc http
-  URL="&baseURL/sasgrid/api/jobs?state=ARCHIVED%nrstr(&limit)=&limit%nrstr(&firstEndTime)=&startDate"
-  out=body
-  headerout=headout
-  headerout_overwrite
-  webusername="&username"
-  webpassword="&pw";
-  headers "Accept"="application/vnd.sas.sasgrid.jobs;version=1;charset=utf-8";
-run;
-
-%end;
+/* Finally, pull any jobs not yet archived. */
+  proc http
+    URL="&baseURL/sasgrid/api/jobs?limit=&limit%nrstr(&firstEndTime)=&startDate"
+    out=body
+    headerout=headout
+    headerout_overwrite
+    webusername="&username"
+    webpassword="&pw";
+    headers "Accept"="application/vnd.sas.sasgrid.jobs;version=1;charset=utf-8";
+  run;
 
 /* Deassign the jobinfo libname. */
 libname jobinfo;
@@ -152,19 +186,48 @@ libname jobinfo json fileref=body;
 %let exists=%sysfunc(varnum(&dsid,id));
 %let rc=%sysfunc(close(&dsid));
 
-%put exists=&exists;
+/* If we do, add them into the table. */
+%if &exists > 0 %then %do;
+  proc sql;
+  insert into jobs
+    select    a.id,
+              b.state, b.queue, b.submitTime, b.startTime, b.endTime, b.processId, b.executionHost, b.exitCode,
+              c.name, c.user, c.cmd from
+              jobinfo.jobs a, jobinfo.jobs_processinginfo b, jobinfo.jobs_request c where a.ordinal_jobs = b.ordinal_jobs and b.ordinal_jobs = c.ordinal_jobs;
+  quit;
+%end;
+
+/* Finally, pull any jobs not yet archived. */
+  proc http
+    URL="&baseURL/sasgrid/api/jobs?limit=&limit%nrstr(&firstEndTime)=&startDate"
+    out=body
+    headerout=headout
+    headerout_overwrite
+    webusername="&username"
+    webpassword="&pw";
+    headers "Accept"="application/vnd.sas.sasgrid.jobs;version=1;charset=utf-8";
+  run;
+
+/* Deassign the jobinfo libname. */
+libname jobinfo;
+
+/* Read in the new job info. */
+libname jobinfo json fileref=body;
+
+/* See if we have any jobs in the result. */
+%let dsid=%sysfunc(open(jobinfo.jobs));
+%let exists=%sysfunc(varnum(&dsid,id));
+%let rc=%sysfunc(close(&dsid));
 
 /* If we do, add them into the table. */
 %if &exists > 0 %then %do;
-proc sql;
-insert into jobs
-  select    a.id,
-            b.state, b.queue, b.submitTime, b.startTime, b.endTime, b.processId, b.executionHost, b.exitCode,
-            c.name, c.user, c.cmd from
-            jobinfo.jobs a, jobinfo.jobs_processinginfo b, jobinfo.jobs_request c where a.ordinal_jobs = b.ordinal_jobs and b.ordinal_jobs = c.ordinal_jobs;
-quit;
-%end;
-
+  proc sql;
+  insert into jobs
+    select    a.id,
+              b.state, b.queue, b.submitTime, b.startTime, b.endTime, b.processId, b.executionHost, b.exitCode,
+              c.name, c.user, c.cmd from
+              jobinfo.jobs a, jobinfo.jobs_processinginfo b, jobinfo.jobs_request c where a.ordinal_jobs = b.ordinal_jobs and b.ordinal_jobs = c.ordinal_jobs;
+  quit;
 %end;
 
 %mend getjobs;
