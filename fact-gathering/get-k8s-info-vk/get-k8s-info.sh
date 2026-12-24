@@ -1,10 +1,10 @@
 #!/bin/bash
 # This script captures information from Kubernetes cluster with a Viya 4 deployment.
-# Date: 16DEC2026
+# Date: 24DEC2026
 #
 # Copyright © 2023, SAS Institute Inc., Cary, NC, USA.  All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-version='get-k8s-info v1.8.00'
+version='get-k8s-info v1.8.13'
 
 # SAS INSTITUTE INC. IS PROVIDING YOU WITH THE COMPUTER SOFTWARE CODE INCLUDED WITH THIS AGREEMENT ("CODE") 
 # ON AN "AS IS" BASIS, AND AUTHORIZES YOU TO USE THE CODE SUBJECT TO THE TERMS HEREOF. BY USING THE CODE, YOU 
@@ -79,7 +79,7 @@ function usage {
     echo "You can also specify options in the command line"
     echo "  $ $script --case CS0001234 --namespace viya-prod --deploypath /home/user/viyadeployment --out /tmp"
     echo;
-    echo "                                 By: Alexandre Gomes - Dec 16, 2026"
+    echo "                                 By: Alexandre Gomes - Dec 24, 2026"
     echo "https://gitlab.sas.com/sbralg/tools-and-scripts/-/blob/main/get-k8s-info"
 }
 function version {
@@ -115,14 +115,27 @@ else
     }
 fi
 
-# Handle ctrl+c
-trap 'cleanUp 130' SIGINT
+outputFile=''; outputFileDone='false'
+# Handle ctrl+c, a dropped session and kill (128 + signal number). With nohup, SIGHUP stays ignored
+trap 'stopScript 130' SIGINT
+trap 'stopScript 129' SIGHUP
+trap 'stopScript 143' SIGTERM
+function killDescendants {
+    local pid
+    for pid in $(ps -o pid= --ppid "$1" 2> /dev/null); do killDescendants "$pid"; kill "$pid" 2> /dev/null; done
+}
+function stopScript {
+    # Nothing interrupts the clean up, not even a terminal that is gone
+    trap '' SIGINT SIGHUP SIGTERM SIGPIPE USR1
+    killDescendants $$ > /dev/null 2>&1
+    cleanUp "$1"
+}
 function cleanUp() {
     tput cnorm
     tput smam
     if [ -f $logfile ]; then 
-        if [[ $1 -eq 1 || $1 -eq 130 || -z $1 ]]; then
-            if [[ $1 -eq 130 || -z $1 ]]; then echo -e "\nFATAL: The script was terminated unexpectedly." | tee -a $logfile; fi
+        if [[ $1 -eq 1 || $1 -gt 128 || -z $1 ]]; then
+            if [[ $1 -gt 128 || -z $1 ]]; then echo -e "\nFATAL: The script was terminated unexpectedly." | tee -a $logfile; fi
             if [[ $isGkiContainer == 'false' ]]; then
                 echo -e "\nScript log saved at: $logfile"
             else
@@ -155,6 +168,9 @@ function cleanUp() {
             wait $assetsPid 2> /dev/null
         fi
     fi
+    if [[ -n "$diskWatcherPid" ]]; then kill "$diskWatcherPid" > /dev/null 2>&1; fi
+    # An empty or incomplete output file must not be sent
+    if [[ -n "$outputFile" && $outputFileDone == 'false' ]]; then rm -f "$outputFile"; fi
     rm -rf ${TEMPDIR:+"$TEMPDIR"} ${updatedScript:+"$updatedScript"} ${k8sApiResources:+"$k8sApiResources"}
     exit $1
 }
@@ -457,7 +473,8 @@ fi
 if [ -z $TFVARSFILE ]; then 
     if $KUBECTLCMD -n kube-system get cm sas-iac-buildinfo > /dev/null 2>&1; then
         if [[ "${isGkiContainer}" == 'false' ]]; then
-            read -p " -> A viya4-iac project was used to create the infrastructure of this environment. Specify the path of the "terraform.tfvars" file that was used (leave blank if not known): " TFVARSFILE
+            echo "INFO: This infrastructure was created with a viya4-iac project." | tee -a $logfile
+            read -p " -> Path of its terraform.tfvars file (leave blank if not known): " TFVARSFILE
             echo "DEBUG: The IaC was used. User provided: $TFVARSFILE" >> $logfile
             TFVARSFILE="${TFVARSFILE/#\~/$HOME}"
         else
@@ -488,9 +505,12 @@ fi
 ANSIBLEVARSFILES=()
 if [ -z $ANSIBLEVARSFILE ]; then
     for ns in $(echo $USER_NS | tr ',' ' '); do
+        # The file of a namespace isn't the one of the next namespace
+        ANSIBLEVARSFILE=''
         if $KUBECTLCMD -n $ns get cm sas-deployment-buildinfo > /dev/null 2>&1; then
             if [[ "${isGkiContainer}" == 'false' ]]; then
-                read -p " -> The viya4-deployment project was used to deploy the environment in the '$ns' namespace. Specify the path of the "ansible-vars.yaml" file that was used (leave blank if not known): " ANSIBLEVARSFILE
+                echo "INFO: Namespace '$ns' was deployed with the viya4-deployment project." | tee -a $logfile
+                read -p " -> Path of its ansible-vars.yaml file (leave blank if not known): " ANSIBLEVARSFILE
                 echo "DEBUG: The DaC was used. User provided: $ANSIBLEVARSFILE" >> $logfile
                 ANSIBLEVARSFILE="${ANSIBLEVARSFILE/#\~/$HOME}"
             else
@@ -1141,21 +1161,22 @@ function ucYamlCheck {
         ucDuplicateKeys -i "${newFiles[@]}" | LC_ALL=C awk -F '\t' '{ print $1 "\t3\t0\t0\t" substr($0, length($1) + 2) }' >> "$dir/findings"
         # One result file per file, then moved to the cache (other processes never read a partial result)
         LC_ALL=C sort -t "$(printf '\t')" -s -k1,1n -k2,2n -k3,3n -k4,4n "$dir/findings" | LC_ALL=C awk -v dir="$dir" -v n=$n '
-            BEGIN { for (i = 1; i <= n; i++) { printf "" > (dir "/r" i); close(dir "/r" i) } }
+            BEGIN { for (i = 1; i <= n; i++) { printf "" > (dir "/r" i); close(dir "/r" i); printf "" > (dir "/c" i); close(dir "/c" i) } split("yaml-syntax yaml-patch duplicate-key", code, " ") }
             {
-                if ($1 != prev) { if (prev != "") close(out); prev = $1; out = dir "/r" $1 }
+                if ($1 != prev) { if (prev != "") { close(out); close(outc) } prev = $1; out = dir "/r" $1; outc = dir "/c" $1 }
                 m = $0; for (k = 1; k <= 4; k++) sub(/^[^\t]*\t/, "", m)
-                print m >> out
+                print m >> out; print code[$2] >> outc
             }'
-        for (( i = 1; i <= n; i++ )); do mv -f "$dir/r$i" "$ucRoot/checks/${fSum[$i]}"; done
+        for (( i = 1; i <= n; i++ )); do mv -f "$dir/c$i" "$ucRoot/checks/${fSum[$i]}.codes"; mv -f "$dir/r$i" "$ucRoot/checks/${fSum[$i]}"; done
     } 2>> $logfile
     rm -rf "$dir"
 }
-# Findings of a file (see ucYamlCheck)
+# Findings of a file (see ucYamlCheck). $2: file for the code of each finding (yaml-syntax, yaml-patch, duplicate-key)
 function ucYamlFindings {
     local sum="${ucSumOf[$1]}" line
     if [[ -z "$sum" || ! -f "$ucRoot/checks/$sum" ]]; then ucYamlCheck "$1"; sum="${ucSumOf[$1]}"; fi
     [[ -n "$sum" && -f "$ucRoot/checks/$sum" ]] || return 0
+    if [[ -n "$2" ]]; then cp "$ucRoot/checks/$sum.codes" "$2"; fi
     while IFS= read -r line || [[ -n "$line" ]]; do printf '%s\n' "$line"; done < "$ucRoot/checks/$sum"
 }
 # Extract the files from the userContent of the SASDeployment objects returned by kubectl
@@ -1204,7 +1225,7 @@ function ucPrepare {
     done
     if [[ ${#yamlFiles[@]} -gt 0 ]]; then
         ucYamlCheck "${yamlFiles[@]}"
-        for f in "${yamlFiles[@]}"; do ucYamlFindings "$f" > "${f%/raw/*}/warn/${f##*/}"; done
+        for f in "${yamlFiles[@]}"; do ucYamlFindings "$f" "${f%/raw/*}/warn/${f##*/}.codes" > "${f%/raw/*}/warn/${f##*/}"; done
     fi
     # Same rules as the deployment assets
     if [[ ${#assetFiles[@]} -gt 0 ]]; then removeSensitiveData "${assetFiles[@]}" > /dev/null; fi
@@ -1325,7 +1346,7 @@ function ucPrepareAssets {
         echo "    - Expanding the userContent of ${rel}" | tee -a $logfile
         setDir="$ucRoot/asset/$(ucSetId "$rel")"
         mkdir -p "$setDir"; printf '%s\n' "$rel" > "$setDir/source"
-        ucYamlFindings "$crFile" > "$setDir/crfindings"
+        ucYamlFindings "$crFile" "$setDir/crfindings.codes" > "$setDir/crfindings"
         # 'label --local' parses the file without contacting the cluster (the CRD isn't needed); the label is never applied
         ucExtract "$setDir" --kubeconfig="$ucRoot/kubeconfig" --cache-dir="$ucRoot/kcache" --request-timeout=2s \
             label --local -f "$crFile" get-k8s-info=parsed
@@ -1593,14 +1614,84 @@ function deploymentUsedFiles {
     for p in "$ucRoot"/asset/*/source; do [[ -f "$p" ]] && used[$(cat "$p")]=1; done
     printf '%s\n' "${!used[@]}" | LC_ALL=C sort > "$ucRoot/used-files"
 }
+# --- Tagged report lines ---
+# The assets validation and the upgrade checks are written once, with a tag before each line that says what the line is:
+#   \001<type><TAB><code><TAB><file>\002<line of the text report>
+# ucReportSplit makes the text report (the lines without tags) and the records used by the JSON files and the master
+# report: these never depend on the wording of the text. Types:
+#   S  section (code: its key)      C  context: the file or subject of the next findings (c: inside the context)
+#   F  finding, O  check without findings, I  information, D  more lines of the finding or information before it
+#   U  header line <key> <label> <value>     P  line about the update path     R  release <version> <1: update step> <label>
+#   N  note <kind> <title> <verdict> <reason> <link>     X  value for the JSON file only <key> <value> (not in the text)
+# The codes of the findings are fixed: other tools use them (docs/report-format.md).
+ucAwkTag='
+function tg(type, code, file) { gsub(/[\t\002]/, " ", file); return "\001" type "\t" code "\t" file "\002" }
+function tx(key, value) { gsub(/[\t\002]/, " ", value); return "\001X\t" key "\t" value "\002" }
+# First letter in upper case, except for names (files, objects, commands with a dash or a dot)
+function upfirst(t) { return (t ~ /^[a-z]+( |$)/ ? toupper(substr(t, 1, 1)) substr(t, 2) : t) }
+'
+# $1: type, $2: code, $3: file, $4: line
+function ucLine {
+    printf '\001%s\t%s\t%s\002%s\n' "$1" "$2" "${3//$'\t'/ }" "$4"
+}
+# The lines of stdin. $1: type, $2: code (or a file with the code of each line, as @file), $3: file, $4: text before each line
+function ucLines {
+    local line code="$2" codes=() i=0
+    if [[ "$code" == @* ]]; then mapfile -t codes < "${code#@}"; fi
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        ucLine "$1" "${codes[i]:-${code##@*}}" "$3" "$4$line"; i=$((i + 1))
+    done
+}
+# Number of findings of a tagged file
+function ucCount {
+    grep -c $'^\001F' "$1"
+}
+# $1: report (assets-validation, upgrade-checks), $2: tagged file, $3: text report, $4: records. Records (tab-separated):
+#   F <report> <section> <context> <severity> <release> <text> <code> <file> <lines of the reports, when not the text>    A <section key> <section title>
+#   U <label> <value> <key>    P <text>    S <version> <1: update step> <label>    X <key> <value>
+#   N <version> <kind> <title> <verdict> <reason> <link>
+# A type that starts with "-" is only for the records: the text report has its own lines (untagged)
+# Inside a value: \036 a new line, \035 a new line in the middle of a sentence (type D, code "+"), \034 the next reason
+function ucReportSplit {
+    : > "$4"
+    # Findings about a release of the update path are information, unless the update is in progress ($deploy has it)
+    LC_ALL=C awk -v rep="$1" -v recs="$4" '
+        function flush() { if (ft != "") print "F\t" rep "\t" sec "\t" ctx sub_ "\t" sev "\t" cur "\t" ft "\t" code "\t" file "\t" vt >> recs; ft = vt = "" }
+        # A line as a value: without the indentation and the dash
+        function plain(t) { gsub(/\t/, " ", t); gsub(/\r/, "", t); sub(/^ +/, "", t); sub(/^- /, "", t); sub(/ +$/, "", t); return t }
+        BEGIN { split("yaml placeholders references", e, " "); for (i in e) err[e[i]] = 1; warn = "warning"; if (rep == "upgrade-checks") sec = "Update path" }
+        substr($0, 1, 1) != "\001" { print; next }
+        {
+            e2 = index($0, "\002"); n = split(substr($0, 2, e2 - 2), q, "\t"); line = substr($0, e2 + 1); y = q[1]
+            if (!sub(/^-/, "", y) && y != "X") print line
+            if (y == "D") { if (ft != "") ft = ft (q[2] == "+" ? "\035" : "\036") plain(line); next }
+            if (y == "V") { vt = vt (vt != "" ? "\036" : "") line; next }
+            flush()
+            if (y == "X") { print "X\t" q[2] "\t" q[3] >> recs; if (q[2] == "updateInProgress") prog = q[3] }
+            else if (y == "S") { sec = line; key = q[2]; ctx = sub_ = ""; print "A\t" key "\t" sec >> recs }
+            else if (y == "C") { ctx = plain(line); sub_ = "" }
+            else if (y == "c") sub_ = (ctx != "" ? ", " : "") plain(line)
+            else if (y == "U") print "U\t" q[3] "\t" q[4] "\t" q[2] >> recs
+            else if (y == "P") print "P\t" plain(line) >> recs
+            else if (y == "R") { cur = q[2]; sec = "Release " cur; print "S\t" cur "\t" q[3] "\t" q[4] >> recs; warn = (prog ? "warning" : "info") }
+            else if (y == "N") {
+                print "N\t" cur "\t" q[2] "\t" q[3] "\t" q[4] "\t" q[5] "\t" q[6] >> recs
+                if (q[4] != "not-applicable") print "F\t" rep "\t" sec "\t\t" (q[4] == "applies" ? warn : "info") "\t" cur "\t" q[3] ": " q[5] "\t" (q[4] == "applies" ? "note-applies" : "note-check") "\t" >> recs
+            } else {
+                if (y != "F") sub_ = ""
+                sev = (y == "O" ? "ok" : (y == "I" ? "info" : (key in err ? "error" : warn))); code = q[2]; file = q[3]; ft = plain(line)
+            }
+        }
+        END { flush() }' "$2" > "$3" 2>> "$logfile"
+}
 # Report entries of a section are collected, then printed by ucReportSection
 function ucReportEntry {
     cat >> "$ucRoot/section-used"
 }
 # $1: message when nothing was found. Sets n to the number of entries
 function ucReportSection {
-    n=$(grep -c '^   [^ ]' "$ucRoot/section-used")
-    if [[ $n -eq 0 ]]; then echo "   $1"; else cat "$ucRoot/section-used"; fi
+    n=$(grep -c $'^\001[^\002]*\002   [^ ]' "$ucRoot/section-used")
+    if [[ $n -eq 0 ]]; then ucLine O ok '' "   $1"; else cat "$ucRoot/section-used"; fi
     : > "$ucRoot/section-used"
 }
 # Report: checks of the deployment assets and of the SASDeployment custom resources
@@ -1636,7 +1727,8 @@ function assetsValidationReport {
             echo "6. SASDeployment custom resources: the files in userContent compared with \$deploy, and the custom resource in"
             echo "   the cluster compared with every SASDeployment file from \$deploy (backups included)."
             echo "7. Deployed release and objects: the release, images and objects of \$deploy (sas-bases, and the output of"
-            echo "   'kustomize build' such as site.yaml) compared with the cluster. Workloads created by operators are left out."
+            echo "   'kustomize build' such as site.yaml) compared with the cluster. Workloads created by operators and inputs of"
+            echo "   the build (sas.com/admin: none) are left out."
             echo "8. Release requirements: Kubernetes, Kustomize, ingress controllers, configuration files and patches,"
             echo "   against the requirements of the release (System Requirements, What's New, Deployment Notes)."
         else
@@ -1649,10 +1741,10 @@ function assetsValidationReport {
             # Files from $deploy (without sas-bases, .git and get-k8s-info temporary directories)
             ( cd "$DEPLOYPATH" && find . \( -path "*/.get-k8s-info.tmp.*" -o -path "./sas-bases" -o -name ".git" \) -prune -o \
                 ! -type d -printf '%y\t%P\n' 2>> $logfile ) | LC_ALL=C sort -t $'\t' -k2 > "$deployFiles"
-            echo; echo "\$deploy: $displayDeployPath"
+            echo; echo "\$deploy: $displayDeployPath"; ucLine X deploy "$displayDeployPath"
             deploymentUsedFiles
             while IFS= read -r f; do [[ -n "$f" ]] && usedFiles[$f]=1; done < "$ucRoot/used-files"
-            echo "Files used by the deployment: ${#usedFiles[@]}"
+            echo "Files used by the deployment: ${#usedFiles[@]}"; ucLine X filesUsed "${#usedFiles[@]}"
             # Checks 1 to 4: files used by the deployment
             yamlFiles=$(awk -F '\t' -v usedFile="$ucRoot/used-files" 'BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
                 $2 ~ /\.ya?ml$/ && ($2 in used) {print $2}' "$deployFiles")
@@ -1666,16 +1758,16 @@ function assetsValidationReport {
             while IFS= read -r f; do [[ -n "$f" && -f "$DEPLOYPATH/$f" ]] && checkFiles+=("$DEPLOYPATH/$f"); done <<< "$yamlFiles"
             if [[ ${#checkFiles[@]} -gt 0 ]]; then ucYamlCheck "${checkFiles[@]}"; fi
 
-            echo; echo "1. YAML syntax and structure"
+            echo; ucLine S yaml '' "1. YAML syntax and structure"
             while IFS= read -r f; do
                 [[ -z "$f" || ! -f "$DEPLOYPATH/$f" ]] && continue
-                findings=$(ucYamlFindings "$DEPLOYPATH/$f")
-                if [[ -n "$findings" ]]; then { echo "   $f"; sed 's/^/     - /' <<< "$findings"; } | ucReportEntry "$f"; fi
+                findings=$(ucYamlFindings "$DEPLOYPATH/$f" "$ucRoot/codes")
+                if [[ -n "$findings" ]]; then { ucLine C '' '' "   $f"; ucLines F "@$ucRoot/codes" "$f" '     - ' <<< "$findings"; } | ucReportEntry "$f"; fi
             done <<< "$yamlFiles"
             ucReportSection "OK: no problems found in $(grep -c . <<< "$yamlFiles") YAML files"
             total=$((total + n))
 
-            echo; echo "2. Placeholders not replaced"
+            echo; ucLine S placeholders '' "2. Placeholders not replaced"
             # "<file><TAB><finding>" for all the files at once, then grouped by file
             if [[ ${#collectedFiles[@]} -gt 0 ]]; then
                 LC_ALL=C awk -v prefix="$DEPLOYPATH/" '
@@ -1685,7 +1777,7 @@ function assetsValidationReport {
             ucReportSection "OK: no placeholders found"
             total=$((total + n))
 
-            echo; echo "3. Missing files and directories referenced by kustomization files"
+            echo; ucLine S references '' "3. Missing files and directories referenced by kustomization files"
             kustFiles=$(awk -F '\t' -v usedFile="$ucRoot/used-files" 'BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
                 $2 ~ /(^|\/)(kustomization\.ya?ml|Kustomization)$/ && ($2 in used) {print $2}' "$deployFiles")
             while IFS= read -r f; do
@@ -1698,52 +1790,52 @@ function assetsValidationReport {
                         echo "$field: $ref (directory without a kustomization file)"
                     fi
                 done)
-                if [[ -n "$findings" ]]; then { echo "   $f"; sed 's/^/     - /' <<< "$findings"; } | ucReportEntry "$f"; fi
+                if [[ -n "$findings" ]]; then { ucLine C '' '' "   $f"; ucLines F missing-reference "$f" '     - ' <<< "$findings"; } | ucReportEntry "$f"; fi
             done <<< "$kustFiles"
             ucReportSection "OK: all references found in $(grep -c . <<< "$kustFiles") kustomization files"
             total=$((total + n))
 
-            echo; echo "4. Windows line endings (CRLF) and byte order marks (BOM)"
+            echo; ucLine S encoding '' "4. Windows line endings (CRLF) and byte order marks (BOM)"
             if [[ ${#collectedFiles[@]} -gt 0 ]]; then
                 LC_ALL=C awk -v prefix="$DEPLOYPATH/" '
                     function flush() { if (f != "" && (crlf || bom)) print f "\t" (crlf ? "CRLF line endings" : "") (crlf && bom ? ", " : "") (bom ? "byte order mark" : "") }
                     FNR == 1 { flush(); f = substr(FILENAME, length(prefix) + 1); crlf = 0; bom = (substr($0, 1, 3) == "\357\273\277") }
                     /\r/ { crlf = 1 }
                     END { flush() }' "${collectedFiles[@]}" 2>> $logfile
-            fi | while IFS=$'\t' read -r f findings; do echo "   $f: $findings" | ucReportEntry "$f"; done
+            fi | while IFS=$'\t' read -r f findings; do ucLine F file-encoding "$f" "   $f: $findings" | ucReportEntry "$f"; done
             ucReportSection "OK: none found"
             total=$((total + n))
 
-            echo; echo "5. Files in site-config not used by the deployment"
+            echo; ucLine S unused '' "5. Files in site-config not used by the deployment"
             unused=$(while IFS=$'\t' read -r field f; do
-                [[ "$f" == site-config/* && -z "${usedFiles[$f]}" ]] && isCollectedAssetPath "./$f" "$field" && echo "   $f"
+                [[ "$f" == site-config/* && -z "${usedFiles[$f]}" ]] && isCollectedAssetPath "./$f" "$field" && ucLine I unused-file "$f" "   $f"
             done < "$deployFiles")
-            if [[ -n "$unused" ]]; then echo "$unused"; else echo "   None"; fi
+            if [[ -n "$unused" ]]; then echo "$unused"; else ucLine I none '' '   None'; fi
         else
             echo; echo "\$deploy: not available"
         fi
 
-        echo; echo "6. SASDeployment custom resources"
+        echo; ucLine S sasdeployments '' "6. SASDeployment custom resources"
         n=0; found=0
         for setDir in "$ucRoot"/asset/* "$ucRoot"/cluster/*; do
             [[ -d "$setDir" ]] || continue
             found=$((found + 1))
             src=$(cat "$setDir/source")
-            if [[ "$setDir" == */asset/* ]]; then echo; echo "   File: $src"; else echo; echo "   Namespace: $src (kubectl get sasdeployments)"; fi
-            if [[ -s "$setDir/crfindings" ]]; then n=$((n + 1)); sed 's/^/     - /' "$setDir/crfindings"; fi
+            if [[ "$setDir" == */asset/* ]]; then echo; ucLine C '' '' "   File: $src"; else echo; ucLine C '' '' "   Namespace: $src (kubectl get sasdeployments)"; fi
+            if [[ -s "$setDir/crfindings" ]]; then n=$((n + 1)); ucLines F "@$setDir/crfindings.codes" "$src" '     - ' < "$setDir/crfindings"; fi
             if [[ ! -s "$setDir/objects" ]]; then
-                echo "     - $(ucReason "$setDir")"; n=$((n + 1)); continue
+                ucLine F user-content-unreadable '' "     - $(ucReason "$setDir")"; n=$((n + 1)); continue
             fi
             for obj in $(cat "$setDir/objects"); do
                 objDir="$setDir/obj/$obj"
                 keyCount=$(wc -l < "$objDir/keys")
-                echo "     SASDeployment $obj: $keyCount files in userContent"
+                ucLine I sasdeployment '' "     SASDeployment $obj: $keyCount files in userContent"
                 # Findings of the files in userContent (when they aren't identical to the file in $deploy)
                 for (( f = 1; f <= keyCount; f++ )); do
                     [[ -s "$objDir/warn/$f" ]] || continue
                     name=$(cat "$objDir/key/$f")
                     if [[ -n "$deployFiles" ]] && cmp -s "$objDir/raw/$f" "$DEPLOYPATH/$name" 2> /dev/null; then continue; fi
-                    n=$((n + 1)); echo "       $name"; sed 's/^/         - /' "$objDir/warn/$f"
+                    n=$((n + 1)); ucLine c '' '' "       $name"; ucLines F "@$objDir/warn/$f.codes" "$name" '         - ' < "$objDir/warn/$f"
                 done
                 # The cluster object is compared with the same object in every SASDeployment file from $deploy (none of
                 # them is assumed to be the one applied): one line each, the details only for the closest one
@@ -1751,30 +1843,30 @@ function assetsValidationReport {
                     best=''; bestN=-1
                     for otherDir in "$ucRoot"/asset/*/obj/"$obj"; do
                         [[ -d "$otherDir" ]] || continue
-                        if [[ -z "$best" ]]; then echo "       Compared with the SASDeployment files from \$deploy:"; fi
+                        if [[ -z "$best" ]]; then ucLine I compared-with-files '' "       Compared with the SASDeployment files from \$deploy:"; fi
                         read -r d h o <<< "$(ucCompare "$objDir" "$otherDir" count)"
                         src=$(cat "${otherDir%/obj/*}/source")
                         if [[ $((d + h + o)) -eq 0 ]]; then
-                            echo "         $src: same files, same content <- matches the cluster (currently applied)"
+                            ucLine D '' '' "         $src: same files, same content <- matches the cluster (currently applied)"
                         else
-                            echo "         $src: $d different, $h only in the cluster, $o only in the file"
+                            ucLine D '' '' "         $src: $d different, $h only in the cluster, $o only in the file"
                         fi
                         if [[ $bestN -lt 0 || $((d + h + o)) -lt $bestN ]]; then best="$otherDir"; bestN=$((d + h + o)); fi
                     done
                     if [[ $bestN -gt 0 ]]; then
-                        echo "       None of them matches the cluster. Closest: $(cat "${best%/obj/*}/source")"
-                        ucCompare "$objDir" "$best"
+                        ucLine I no-matching-file '' "       None of them matches the cluster. Closest: $(cat "${best%/obj/*}/source")"
+                        ucCompare "$objDir" "$best" | ucLines D
                     fi
                 fi
                 # Compared with the current files
                 if [[ -n "$deployFiles" ]]; then
-                    echo "       Compared with \$deploy:"
-                    ucCompare "$objDir" ''
+                    ucLine I compared-with-deploy '' "       Compared with \$deploy:"
+                    ucCompare "$objDir" '' | ucLines D
                 fi
             done
         done
-        if [[ $found -eq 0 ]]; then echo; echo "   No SASDeployment custom resources found"
-        elif [[ $n -eq 0 ]]; then echo; echo "   OK: no problems found"; fi
+        if [[ $found -eq 0 ]]; then echo; ucLine I none '' "   No SASDeployment custom resources found"
+        elif [[ $n -eq 0 ]]; then echo; ucLine O ok '' "   OK: no problems found"; fi
         total=$((total + n))
         if [[ -n "$deployFiles" ]]; then
             deployedReport
@@ -1783,7 +1875,10 @@ function assetsValidationReport {
             releaseReport
         fi
         echo; echo "Total: $total file(s) with findings$( [[ $((n7 + n8)) -gt 0 ]] && echo ", $((n7 + n8)) finding(s) about the deployed release, objects and requirements")"
-    } > "$report" 2>> $logfile
+    } > "$ucRoot/assets-validation.tagged" 2>> $logfile
+    mkdir -p "$TEMPDIR/.get-k8s-info/records"
+    ucReportSplit assets-validation "$ucRoot/assets-validation.tagged" "$report" "$TEMPDIR/.get-k8s-info/records/assets-validation.tsv"
+    ucReportJson assets-validation
 }
 # --- Deployed release and objects (report section 7) ------------------------------------------------------------------
 # Objects of manifests (kustomize build output) or of the cluster (collected JSON), parsed by kubectl. Lines:
@@ -1848,7 +1943,7 @@ function deployedReport {
     local -A seen
     n7=0
     mkdir -p "$dir"
-    echo; echo "7. Deployed release and objects"
+    echo; ucLine S deployed '' "7. Deployed release and objects"
     # Built manifests: files with a generated sas-deployment-metadata ConfigMap (kustomize adds a hash to its name)
     while IFS=$'\t' read -r k f; do
         [[ "$k" == 'f' && ( "$f" == *.yaml || "$f" == *.yml ) && "$f" != sas-bases/* ]] && manifests+=("$DEPLOYPATH/$f")
@@ -1896,14 +1991,14 @@ function deployedReport {
         nsHow='the only Viya namespace collected'
     fi
     if [[ -z "$ns" ]]; then
-        echo; echo "   Skipped: the namespace of this deployment couldn't be determined (no namespace in kustomization.yaml)."
+        echo; ucLine I skipped '' "   Skipped: the namespace of this deployment couldn't be determined (no namespace in kustomization.yaml)."
         return
     fi
     if [[ ! -d "$TEMPDIR/kubernetes/$ns/json" ]]; then
-        echo; echo "   Skipped: namespace $ns ($nsHow) wasn't collected."
+        echo; ucLine I skipped '' "   Skipped: namespace $ns ($nsHow) wasn't collected."
         return
     fi
-    echo "   Namespace: $ns ($nsHow)"
+    ucLine I namespace '' "   Namespace: $ns ($nsHow)"; ucLine X namespace "$ns"
     printf '%s\n' "$ns" > "$dir/ns"
     for f in configmaps cronjobs daemonsets deployments horizontalpodautoscalers persistentvolumeclaims poddisruptionbudgets podtemplates \
              rolebindings roles serviceaccounts services statefulsets; do
@@ -1921,7 +2016,7 @@ function deployedReport {
     done
 
     # Release
-    echo; echo "   Release"
+    echo; ucLine C '' '' "   Release"
     # Cluster: the sas-deployment-metadata ConfigMaps, and the number of workloads using each one (kustomize gives it a new
     # name when its content changes)
     used=$(LC_ALL=C awk -F '\t' '$1 == "REF" && $3 ~ /^sas-deployment-metadata/ && !(($2, $3) in s) { s[$2, $3] = 1; c[$3]++ }
@@ -1935,9 +2030,9 @@ function deployedReport {
             for (x in cms) print "cluster:" x "\tUSE\t" ((x in c) ? "used by " c[x] " workload(s)" : "not used by any workload")
         }' "$dir/cluster" | sort -u >> "$dir/release"
     if [[ ! -s "$dir/release" ]]; then
-        echo "     No release information found (no sas-bases, SASDeployment file, built manifest or sas-deployment-metadata)."
+        ucLine I no-release-information '' "     No release information found (no sas-bases, SASDeployment file, built manifest or sas-deployment-metadata)."
     else
-        LC_ALL=C awk -F '\t' -v used="cluster:$used" '
+        LC_ALL=C awk -F '\t' -v used="cluster:$used" "$ucAwkTag"'
             { if (!($1 in seen)) { seen[$1] = 1; order[++n] = $1 } v[$1, $2] = $3 }
             function show(s,   t) {
                 t = ((s, "DISPLAY_NAME") in v) ? v[s, "DISPLAY_NAME"] : (((s, "NAME") in v) ? v[s, "NAME"] : "") (((s, "VERSION") in v) ? " " v[s, "VERSION"] : "")
@@ -1951,7 +2046,7 @@ function deployedReport {
                 for (i = 1; i <= n; i++) {
                     s = order[i]; label = s
                     if (s ~ /^cluster:/) { sub(/^cluster:/, "", label); label = "cluster, ConfigMap " label } else label = "$deploy, " s
-                    print "     " label ":"; print "         " show(s)
+                    print tg("I", "deployed-release") "     " label ":"; print tg("D") "         " show(s)
                 }
                 split("NAME VERSION RELEASE", ks, " ")
                 for (i = 1; i <= n; i++) {
@@ -1963,18 +2058,18 @@ function deployedReport {
                     files[d] = files[d] (d in files && files[d] != "" ? ", " : "") s
                 }
                 for (i = 1; i <= dn; i++) {
-                    print "     - The cluster runs another release than " files[dOrder[i]] ":"
-                    print "         " dOrder[i]
+                    print tg("F", "release-mismatch") "     - The cluster runs another release than " files[dOrder[i]] ":"
+                    print tg("D") "         " dOrder[i]
                 }
             }' "$dir/release" | tee "$dir/release.report"
-        n7=$((n7 + $(grep -c '^     - ' "$dir/release.report")))
+        n7=$((n7 + $(ucCount "$dir/release.report")))
     fi
 
     # Images compared with the release in $deploy (sas-bases)
     if [[ -f "$DEPLOYPATH/sas-bases/.orchestration/images.yaml" ]]; then
-        echo; echo "   Images compared with sas-bases/.orchestration/images.yaml"
+        echo; ucLine C '' '' "   Images compared with sas-bases/.orchestration/images.yaml"
         ucDocValues "$DEPLOYPATH/sas-bases/.orchestration/images.yaml" '{{if eq (printf "%T" .doc) "map[string]interface {}"}}{{if eq (printf "%T" .doc.spec) "map[string]interface {}"}}{{if eq (printf "%T" .doc.spec.images) "map[string]interface {}"}}{{range $k, $v := .doc.spec.images}}{{$v}}{{"\n"}}{{end}}{{end}}{{end}}{{end}}' > "$dir/images"
-        LC_ALL=C awk -F '\t' '
+        LC_ALL=C awk -F '\t' "$ucAwkTag"'
             # Image name without the registry, and its tag or digest
             function split2(img, r,   p, s) { s = img; p = index(s, "@"); if (p) { r[2] = substr(s, p + 1); s = substr(s, 1, p - 1) } else r[2] = ""
                 sub(/^.*\//, "", s); p = index(s, ":"); if (p) { if (r[2] == "") r[2] = substr(s, p + 1); s = substr(s, 1, p - 1) } r[1] = s }
@@ -1983,39 +2078,39 @@ function deployedReport {
             $1 == "IMG" { split2($4, r); if (!(r[1] in want)) next; total++
                 if (want[r[1]] != r[2]) { bad++; if (bad <= 25) list[bad] = "       " $2 " (" $3 "): " r[1] " " r[2] " instead of " want[r[1]] } }
             END {
-                if (total == 0) { print "     No container of the cluster uses an image listed in images.yaml."; exit }
-                if (bad == 0) { print "     OK: the " total " containers with SAS images use the images of this release"; exit }
-                print "     - " bad " of " total " containers use other images than this release (an update not applied, or not finished):"
-                for (i = 1; i <= bad && i <= 25; i++) print list[i]
-                if (bad > 25) print "       ... and " (bad - 25) " more"
+                if (total == 0) { print tg("I", "no-listed-images") "     No container of the cluster uses an image listed in images.yaml."; exit }
+                if (bad == 0) { print tg("O", "ok") "     OK: the " total " containers with SAS images use the images of this release"; exit }
+                print tg("F", "images-differ-from-release") "     - " bad " of " total " containers use other images than this release (an update not applied, or not finished):"
+                for (i = 1; i <= bad && i <= 25; i++) print tg("D") list[i]
+                if (bad > 25) print tg("D") "       ... and " (bad - 25) " more"
             }' "$dir/images" "$dir/cluster" | tee "$dir/images.report"
-        n7=$((n7 + $(grep -c '^     - ' "$dir/images.report")))
+        n7=$((n7 + $(ucCount "$dir/images.report")))
     fi
 
     # Built manifests compared with the cluster
-    echo; echo "   Output of 'kustomize build' in \$deploy"
+    echo; ucLine C '' '' "   Output of 'kustomize build' in \$deploy"
     if [[ ${#manifests[@]} -eq 0 ]]; then
-        echo "     None found"
+        ucLine I none '' "     None found"
         return
     fi
     for m in "${manifests[@]}"; do
         rel="${m#$DEPLOYPATH/}"
-        echo "     $rel (modified $(date -r "$m" '+%Y-%m-%d %H:%M' 2> /dev/null))"
+        ucLine I manifest "$rel" "     $rel (modified $(date -r "$m" '+%Y-%m-%d %H:%M' 2> /dev/null))"
         if [[ -s "$dir/m$(ucSetId "$m").failed" || ! -s "$dir/m$(ucSetId "$m")" ]]; then
-            echo "       - Can't be read by kubectl (see section 1)"; n7=$((n7 + 1)); continue
+            ucLine F manifest-unreadable "$rel" "       - Can't be read by kubectl (see section 1)"; n7=$((n7 + 1)); continue
         fi
         # Files changed after the build
         newer=$( cd "$DEPLOYPATH" && find kustomization.yaml site-config -path '*/.get-k8s-info.tmp.*' -prune -o -type f -newer "$m" -print 2>> $logfile | LC_ALL=C sort )
         if [[ -n "$newer" ]]; then
             count=$(grep -c . <<< "$newer")
-            echo "       - $count file(s) changed after it was built (it doesn't include these changes):"
-            head -10 <<< "$newer" | sed 's/^/           /'; if [[ $count -gt 10 ]]; then echo "           ... and $((count - 10)) more"; fi
+            ucLine F manifest-outdated "$rel" "       - $count file(s) changed after it was built (it doesn't include these changes):"
+            head -10 <<< "$newer" | ucLines D '' '' '           '; if [[ $count -gt 10 ]]; then ucLine D '' '' "           ... and $((count - 10)) more"; fi
             n7=$((n7 + 1))
         fi
         if [[ -d "$DEPLOYPATH/sas-bases" ]] && [[ -n "$(find "$DEPLOYPATH/sas-bases" -type f -newer "$m" -print -quit 2>> $logfile)" ]]; then
-            echo "       - sas-bases was replaced after it was built (built with another release?)"; n7=$((n7 + 1))
+            ucLine F manifest-older-than-sas-bases "$rel" "       - sas-bases was replaced after it was built (built with another release?)"; n7=$((n7 + 1))
         fi
-        LC_ALL=C awk -F '\t' -v ns="$ns" -v kindsFile="$dir/kinds" '
+        LC_ALL=C awk -F '\t' -v ns="$ns" -v kindsFile="$dir/kinds" -v mf="$rel" "$ucAwkTag"'
             BEGIN {
                 # Collected file of each kind
                 split("ConfigMap configmaps CronJob cronjobs DaemonSet daemonsets Deployment deployments HorizontalPodAutoscaler horizontalpodautoscalers PersistentVolumeClaim persistentvolumeclaims PodDisruptionBudget poddisruptionbudgets PodTemplate podtemplates RoleBinding rolebindings Role roles ServiceAccount serviceaccounts Service services StatefulSet statefulsets ClusterRole clusterroles ClusterRoleBinding clusterrolebindings CustomResourceDefinition customresourcedefinitions", a, " ")
@@ -2038,6 +2133,9 @@ function deployedReport {
                 for (i = 1; i <= mn; i++) {
                     key = mOrder[i]; split(key, kn, "\t")
                     if (!(kn[1] in file) || !(file[kn[1]] in collected) || (key in cObj)) continue
+                    # sas.com/admin: none marks inputs of the build (e.g. *-inputs, *-user-configuration ConfigMaps): no apply step
+                    # selects them, so they are never in the cluster
+                    if (mObj[key] == "none") continue
                     # Generated ConfigMap with another hash: see the generated names below
                     if (kn[1] == "ConfigMap" && match(kn[2], /-[a-z0-9]+$/) && RLENGTH == 11 && (base(kn[2]) in cBase)) { otherHash++; continue }
                     missing++; step = (mObj[key] != "" ? mObj[key] : "no sas.com/admin label"); byStep[step]++
@@ -2047,9 +2145,9 @@ function deployedReport {
                     s = ""; split("cluster-wide cluster-local namespace", so, " ")
                     for (j = 1; j <= 3; j++) if (so[j] in byStep) { s = s (s == "" ? "" : ", ") so[j] ": " byStep[so[j]]; delete byStep[so[j]] }
                     for (st in byStep) s = s (s == "" ? "" : ", ") st ": " byStep[st]
-                    print "       - " missing " object(s) not in the cluster (" s "). Was each kubectl apply step run?"
-                    for (i = 1; i <= missing && i <= 30; i++) print mList[i]
-                    if (missing > 30) print "           ... and " (missing - 30) " more"
+                    print tg("F", "objects-missing", mf) "       - " missing " object(s) not in the cluster (" s "). Was each kubectl apply step run?"
+                    for (i = 1; i <= missing && i <= 30; i++) print tg("D") mList[i]
+                    if (missing > 30) print tg("D") "           ... and " (missing - 30) " more"
                 }
                 # In the cluster, not in the manifest (SAS workloads only, without those created by a controller, e.g. an operator)
                 for (i = 1; i <= cn; i++) {
@@ -2058,9 +2156,9 @@ function deployedReport {
                     extra++; if (extra <= 30) eList[extra] = "           " kn[1] " " kn[2]
                 }
                 if (extra) {
-                    print "       - " extra " SAS workload(s) in the cluster aren\047t in it (from another release or component, not pruned?):"
-                    for (i = 1; i <= extra && i <= 30; i++) print eList[i]
-                    if (extra > 30) print "           ... and " (extra - 30) " more"
+                    print tg("F", "workloads-not-in-manifest", mf) "       - " extra " SAS workload(s) in the cluster aren\047t in it (from another release or component, not pruned?):"
+                    for (i = 1; i <= extra && i <= 30; i++) print tg("D") eList[i]
+                    if (extra > 30) print tg("D") "           ... and " (extra - 30) " more"
                 }
                 # Generated ConfigMaps and Secrets used by the workloads: same name, other hash
                 for (i = 1; i <= wn; i++) {
@@ -2076,27 +2174,27 @@ function deployedReport {
                     }
                 }
                 if (gen) {
-                    print "       - " gen " workload(s) use other generated ConfigMaps/Secrets than the file (it was built again after the"
-                    print "         last apply, or wasn\047t applied):"
-                    for (i = 1; i <= gen && i <= 20; i++) print gList[i]
-                    if (gen > 20) print "           ... and " (gen - 20) " more"
+                    print tg("F", "generated-names-differ", mf) "       - " gen " workload(s) use other generated ConfigMaps/Secrets than the file (it was built again after the"
+                    print tg("D", "+") "         last apply, or wasn\047t applied):"
+                    for (i = 1; i <= gen && i <= 20; i++) print tg("D") gList[i]
+                    if (gen > 20) print tg("D") "           ... and " (gen - 20) " more"
                 }
                 # Images
                 for (i = 1; i <= in_; i++) if (((c = iOrder[i]) in cImg) && cImg[c] != mImg[c]) { img++; if (img <= 20) { split(c, wc, "\t"); iList[img] = "           " wc[1] " (" wc[2] "): " cImg[c] " in the cluster, " mImg[c] " in the file" } }
                 if (img) {
-                    print "       - " img " container(s) run other images than the file:"
-                    for (i = 1; i <= img && i <= 20; i++) print iList[i]
-                    if (img > 20) print "           ... and " (img - 20) " more"
+                    print tg("F", "images-differ-from-manifest", mf) "       - " img " container(s) run other images than the file:"
+                    for (i = 1; i <= img && i <= 20; i++) print tg("D") iList[i]
+                    if (img > 20) print tg("D") "           ... and " (img - 20) " more"
                 }
-                if (otherHash) print "       - " otherHash " generated ConfigMap(s) of the file exist in the cluster with another hash (other content)"
-                if (!missing && !extra && !gen && !img && !otherHash) print "         OK: the objects, generated ConfigMaps/Secrets and images in the cluster match it"
+                if (otherHash) print tg("F", "configmaps-differ", mf) "       - " otherHash " generated ConfigMap(s) of the file exist in the cluster with another hash (other content)"
+                if (!missing && !extra && !gen && !img && !otherHash) print tg("O", "ok", mf) "         OK: the objects, generated ConfigMaps/Secrets and images in the cluster match it"
             }' "$dir/m$(ucSetId "$m")" "$dir/cluster" | tee "$dir/m.report"
-        n7=$((n7 + $(grep -c '^       - ' "$dir/m.report")))
+        n7=$((n7 + $(ucCount "$dir/m.report")))
     done
 }
 # --- Release requirements (report section 8) --------------------------------------------------------------------------
 # awk functions shared by the release checks: version numbers, release ids (S:YYYY.MM Stable, L:YYYY.MM LTS) and names
-ucAwkRel='
+ucAwkRel="$ucAwkTag"'
 function vnum(v,   a) { split(v, a, "."); return a[1] * 100 + a[2] }
 function semver(v,   a, n, i, r) { sub(/^v/, "", v); n = split(v, a, "."); r = 0; for (i = 1; i <= 3; i++) r = r * 1000 + (i <= n ? a[i] + 0 : 0); return r }
 function relname(id) { return (substr(id, 1, 1) == "L" ? "LTS " : "Stable ") substr(id, 3) }
@@ -2105,6 +2203,17 @@ function relid(name, ver,   a) {
     if (name ~ /lts/) p = "L:"; else if (name ~ /stable/) p = "S:"; else return ""
     if (!match(ver, /^[0-9]+\.[0-9]+$/)) return ""
     split(ver, a, "."); return p (ver == "2022.1" ? ver : a[1] "." sprintf("%02d", a[2]))
+}
+# A rule of a release (rid) applies to a release (id) of the same cadence, up to it (Stable and LTS rules are separate)
+function upto(rid, id) { return substr(rid, 1, 1) == substr(id, 1, 1) && vnum(substr(rid, 3)) <= vnum(substr(id, 3)) }
+# A file of site-config (f) comes from an example (p: its path in sas-bases/examples): same name, under the same top
+# folder. own: folder of the example, when sas-bases still has that file name in another folder: f must be in it
+function fromex(f, p, own,   c, b) {
+    split(p, c, "/"); b = p; sub(/^.*\//, "", b); f = "/" f
+    if (substr(f, length(f) - length(b)) != "/" b || !index(f, c[1])) return 0
+    if (own == "") return 1
+    if (own == c[1]) { b = "/" own "/" b; return substr(f, length(f) - length(b) + 1) == b }
+    return index(f, "/" own "/") > 0
 }
 function inranges(n, r,   p, i, b, k) { k = split(r, p, ","); for (i = 1; i <= k; i++) { if (split(p[i], b, "-") == 2) { if (n >= b[1] && n <= b[2]) return 1 } else if (n == p[i] + 0) return 1 } return 0 }
 '
@@ -2223,17 +2332,19 @@ function releaseReport {
         fi
     fi
     rId="${aId:-$cId}"
-    echo; echo "8. Release requirements"
-    echo "   Rules up to: $(LC_ALL=C awk -F '\t' "$ucAwkRel"'$1 == "rel" { l = $2 } END { print relname(l) }' "$ucRoot/rules.tsv")"
-    echo "   Release in the cluster: $( [[ -n "$cId" ]] && LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$cId" || echo 'unknown')$( [[ -n "$cCm" ]] && echo " (ConfigMap $cCm)")"
-    [[ -n "$deploy" ]] && echo "   Release in \$deploy:    $( [[ -n "$aId" ]] && LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$aId" || echo 'unknown')$( [[ -n "$aSrc" ]] && echo " ($aSrc)")"
+    echo; ucLine S requirements '' "8. Release requirements"
+    ucLine I rules-up-to '' "   get-k8s-info rules: up to $(LC_ALL=C awk -F '\t' "$ucAwkRel"'$1 == "rel" { l = $2 } END { print relname(l) }' "$ucRoot/rules.tsv")"
+    ucLine I cluster-release '' "   Release in the cluster: $( [[ -n "$cId" ]] && LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$cId" || echo 'unknown')$( [[ -n "$cCm" ]] && echo " (ConfigMap $cCm)")"
+    [[ -n "$deploy" ]] && ucLine I deploy-release '' "   Release in \$deploy:    $( [[ -n "$aId" ]] && LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$aId" || echo 'unknown')$( [[ -n "$aSrc" ]] && echo " ($aSrc)")"
+    if [[ -n "$cId" ]]; then ucLine X clusterRelease "$(LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$cId")"; fi
+    if [[ -n "$aId" ]]; then ucLine X deployRelease "$(LC_ALL=C awk "$ucAwkRel"'BEGIN { print relname(ARGV[1]) }' "$aId")"; fi
     [[ -n "$aId$cId" ]] || return
     if [[ -n "$aId" && -n "$cId" && "$aId" != "$cId" ]]; then
-        echo "   - The cluster and \$deploy have different releases: an update not applied or not finished?"; n8=$((n8 + 1))
+        ucLine F release-mismatch '' "   - The cluster and \$deploy have different releases: an update not applied or not finished?"; n8=$((n8 + 1))
     fi
 
     # Kubernetes: server and nodes, against the release of the cluster and of $deploy
-    echo; echo "   Kubernetes"
+    echo; ucLine C '' '' "   Kubernetes"
     ucK8sData | tee "$dir/k8s-data" | LC_ALL=C awk -F '\t' -v c="$cId" -v a="$aId" "$ucAwkRel"'
         FILENAME == ARGV[1] { if ($1 == "k8s") k8s[$2] = $3; else if ($1 == "ocp") ocp[$2] = $3; next }
         $1 == "server" { server = $2 } $1 == "node" { nodes[$2]++; if (!($2 in seen)) { seen[$2] = 1; no[++nn] = $2 } }
@@ -2242,43 +2353,43 @@ function releaseReport {
             if (id == "") return
             # Red Hat OpenShift: SAS supports OpenShift versions
             if (ov != "") {
-                if (!(id in ocp)) print "     No OpenShift requirement known for " relname(id) " (" what ")"
-                else if (index(" " ocp[id] " ", " " ov " ")) print "     OK: " relname(id) " (" what ") supports OpenShift " ocp[id]
-                else print "     - OpenShift " ov ": not supported by " relname(id) " (" what "), which supports " ocp[id]
+                if (!(id in ocp)) print tg("I", "openshift-version") "     No OpenShift requirement known for " relname(id) " (" what ")"
+                else if (index(" " ocp[id] " ", " " ov " ")) print tg("O", "openshift-version") "     OK: " relname(id) " (" what ") supports OpenShift " ocp[id]
+                else print tg("F", "openshift-version") "     - OpenShift " ov ": not supported by " relname(id) " (" what "), which supports " ocp[id]
                 return
             }
-            if (!(id in k8s)) { print "     No Kubernetes requirement known for " relname(id) " (" what ")"; return }
+            if (!(id in k8s)) { print tg("I", "kubernetes-version") "     No Kubernetes requirement known for " relname(id) " (" what ")"; return }
             split(k8s[id], s, " "); delete ok; for (i in s) ok[s[i]] = 1
             bad = ""; if (server != "" && !(server in ok)) bad = server
             for (i = 1; i <= nn; i++) if (!(no[i] in ok) && no[i] != server) bad = bad (bad == "" ? "" : ", ") no[i]
-            if (bad == "") print "     OK: " relname(id) " (" what ") supports Kubernetes " k8s[id]
-            else print "     - Kubernetes " bad ": not supported by " relname(id) " (" what "), which supports " k8s[id]
+            if (bad == "") print tg("O", "kubernetes-version") "     OK: " relname(id) " (" what ") supports Kubernetes " k8s[id]
+            else print tg("F", "kubernetes-version") "     - Kubernetes " bad ": not supported by " relname(id) " (" what "), which supports " k8s[id]
         }
         END {
             t = ""; for (i = 1; i <= nn; i++) t = t (t == "" ? "" : ", ") no[i] " (" nodes[no[i]] " node(s))"
-            print "     Cluster: " (ov != "" ? "OpenShift " ov ", " : "") "Kubernetes " (server != "" ? server : "unknown") " (server)" (t != "" ? ", nodes: " t : "")
+            print tg("I", "cluster-version") "     Cluster: " (ov != "" ? "OpenShift " ov ", " : "") "Kubernetes " (server != "" ? server : "unknown") " (server)" (t != "" ? ", nodes: " t : "")
             if (server == "" && nn == 0) exit
             check(c, "in the cluster"); if (a != c) check(a, "in $deploy")
         }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
-    n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+    n8=$((n8 + $(ucCount "$dir/s8")))
 
     # Kustomize on this machine (manual deployments run kustomize build here)
     if [[ -n "$deploy" && -s "$TEMPDIR/versions/kustomize.txt" && -n "$rId" ]]; then
-        echo; echo "   Kustomize (on the machine where get-k8s-info ran)"
+        echo; ucLine C '' '' "   Kustomize (on the machine where get-k8s-info ran)"
         v=$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' "$TEMPDIR/versions/kustomize.txt" | head -1)
         printf '%s\n' "$v" > "$dir/kustomize-version"
         LC_ALL=C awk -F '\t' -v id="$rId" -v v="$v" "$ucAwkRel"'$1 == "kust" && $2 == id { want = $3 }
             END {
-                if (want == "") { print "     Kustomize " v ". No requirement known for " relname(id) "."; exit }
+                if (want == "") { print tg("I", "kustomize-version") "     Kustomize " v ". No requirement known for " relname(id) "."; exit }
                 n = split(want, w, " "); for (i = 1; i <= n; i++) if (w[i] == v) ok = 1
-                if (ok) print "     OK: Kustomize " v " (" relname(id) ": " want ")"
+                if (ok) print tg("O", "kustomize-version") "     OK: Kustomize " v " (" relname(id) ": " want ")"
                 else {
-                    print "     - Kustomize " v "; " relname(id) " requires Kustomize " want (n > 1 ? " (the last one is recommended)" : "") "."
-                    print "       Applies to manual deployments (kustomize build on this machine). The SAS Deployment Operator and"
-                    print "       sas-orchestration use the Kustomize version delivered with the release."
+                    print tg("F", "kustomize-version") "     - Kustomize " v "; " relname(id) " requires Kustomize " want (n > 1 ? " (the last one is recommended)" : "") "."
+                    print tg("D") "       Applies to manual deployments (kustomize build on this machine). The SAS Deployment Operator and"
+                    print tg("D", "+") "       sas-orchestration use the Kustomize version delivered with the release."
                 }
             }' "$ucRoot/rules.tsv" | tee "$dir/s8"
-        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+        n8=$((n8 + $(ucCount "$dir/s8")))
     fi
 
     # Ingress controllers (the release in the cluster, or in $deploy when unknown)
@@ -2301,45 +2412,45 @@ function releaseReport {
             args=$(ucKubectlParseArgs "{{if eq .kind \"ConfigMap\"}}{{if eq .metadata.name \"$cm\"}}{{if .data}}{{range \$k, \$v := .data}}{{if or (eq \$k \"annotations-risk-level\") (eq \$k \"allow-snippet-annotations\") (eq \$k \"strict-validate-path-type\")}}{{\$k}}={{\$v}}{{\"\\n\"}}{{else if eq \$k \"annotation-value-word-blocklist\"}}{{\$k}}=set{{\"\\n\"}}{{end}}{{end}}{{end}}found=1{{\"\\n\"}}{{end}}{{end}}" \
                 -f "$TEMPDIR/kubernetes/$ns/json/configmaps.json" 2>> $logfile | tr '\n' ' ')
         fi
-        echo; echo "   $( [[ "$f" == *_contour-version.txt ]] && echo 'Contour' || echo 'ingress-nginx') controller (namespace $ns): $img"
+        echo; ucLine C '' '' "   $( [[ "$f" == *_contour-version.txt ]] && echo 'Contour' || echo 'ingress-nginx') controller (namespace $ns): $img"
         LC_ALL=C awk -F '\t' -v ids="$cId $aId" -v v="$v" -v contour="$( [[ "$f" == *_contour-version.txt ]] && echo 1)" -v cm="$cm" -v cfg="$args" "$ucAwkRel"'
             BEGIN { nid = split(ids, id, " "); if (nid == 2 && id[1] == id[2]) nid = 1 }
             {
                 for (j = 1; j <= nid; j++) {
                     r = vnum(substr(id[j], 3))
-                    if ($1 == "nginxmin" && vnum($2) <= r && semver($3) > semver(nmin[j])) { nmin[j] = $3; nfrom[j] = $2 }
-                    if ($1 == "contourmin" && vnum($2) <= r && semver($3) > semver(cmin[j])) { cmin[j] = $3; cfrom[j] = $2 }
-                    if ($1 == "nginxbad" && vnum($2) <= r && r <= vnum($3) && semver($4) == semver(v)) bad[j] = $4
-                    if ($1 == "nginxretired" && vnum($2) <= r) retired = 1
+                    if ($1 == "nginxmin" && upto($2, id[j]) && semver($3) > semver(nmin[j])) { nmin[j] = $3; nfrom[j] = substr($2, 3) }
+                    if ($1 == "contourmin" && upto($2, id[j]) && semver($3) > semver(cmin[j])) { cmin[j] = $3; cfrom[j] = substr($2, 3) }
+                    if ($1 == "nginxbad" && upto($2, id[j]) && r <= vnum($3) && semver($4) == semver(v)) bad[j] = $4
+                    if ($1 == "nginxretired" && upto($2, id[j])) retired = 1
                 }
             }
             END {
-                if (v !~ /^v?[0-9]+\.[0-9]+/) { print "     Version unknown (image tag " v ")"; exit }
+                if (v !~ /^v?[0-9]+\.[0-9]+/) { print tg("I", "ingress-version") "     Version unknown (image tag " v ")"; exit }
                 for (j = 1; j <= nid; j++) {
                     where = relname(id[j]) (nid == 2 ? (j == 1 ? ", in the cluster," : ", in $deploy,") : "")
                     if (contour) {
-                        if (cmin[j] != "" && semver(v) < semver(cmin[j])) print "     - Contour " v ": " where " requires Contour " cmin[j] " or later (since " cfrom[j] ")"
-                        else print "     OK: Contour " v " (" where (cmin[j] != "" ? " requires " cmin[j] " or later" : " no minimum known") ")"
+                        if (cmin[j] != "" && semver(v) < semver(cmin[j])) print tg("F", "ingress-version") "     - Contour " v ": " where " requires Contour " cmin[j] " or later (since " cfrom[j] ")"
+                        else print tg("O", "ingress-version") "     OK: Contour " v " (" where (cmin[j] != "" ? " requires " cmin[j] " or later" : " no minimum known") ")"
                         continue
                     }
-                    if (nmin[j] != "" && semver(v) < semver(nmin[j])) print "     - ingress-nginx " v ": " where " requires ingress-nginx " nmin[j] " or later (since " nfrom[j] ")"
-                    else if (bad[j] != "") print "     - ingress-nginx " v " isn\047t supported by " where
-                    else print "     OK: ingress-nginx " v " (" where (nmin[j] != "" ? " requires " nmin[j] " or later" : " no minimum known") ")"
+                    if (nmin[j] != "" && semver(v) < semver(nmin[j])) print tg("F", "ingress-version") "     - ingress-nginx " v ": " where " requires ingress-nginx " nmin[j] " or later (since " nfrom[j] ")"
+                    else if (bad[j] != "") print tg("F", "ingress-version") "     - ingress-nginx " v " isn\047t supported by " where
+                    else print tg("O", "ingress-version") "     OK: ingress-nginx " v " (" where (nmin[j] != "" ? " requires " nmin[j] " or later" : " no minimum known") ")"
                 }
                 if (contour) exit
-                if (retired) print "     - ingress-nginx was retired by the Kubernetes community in March 2026: SAS supports replacing it with Contour"
+                if (retired) print tg("F", "ingress-nginx-retired") "     - ingress-nginx was retired by the Kubernetes community in March 2026: SAS supports replacing it with Contour"
                 n = split(cfg, c, " "); for (i = 1; i <= n; i++) { split(c[i], kv, "="); s[kv[1]] = kv[2] }
-                if (!("found" in s)) { print "     ConfigMap " cm " not found in the collected data: settings not checked"; exit }
+                if (!("found" in s)) { print tg("I", "ingress-settings") "     ConfigMap " cm " not found in the collected data: settings not checked"; exit }
                 if (semver(v) >= semver("1.12.0") && s["annotations-risk-level"] != "Critical")
-                    print "     - ConfigMap " cm ": annotations-risk-level must be Critical with ingress-nginx 1.12 and later (Deployment Guide: Required ingress-nginx Controller Configuration)"
+                    print tg("F", "ingress-settings") "     - ConfigMap " cm ": annotations-risk-level must be Critical with ingress-nginx 1.12 and later (Deployment Guide: Required ingress-nginx Controller Configuration)"
                 if (s["allow-snippet-annotations"] != "true")
-                    print "     - ConfigMap " cm ": allow-snippet-annotations must be \"true\": the SAS Viya platform requires custom snippets"
+                    print tg("F", "ingress-settings") "     - ConfigMap " cm ": allow-snippet-annotations must be \"true\": the SAS Viya platform requires custom snippets"
                 if (!("annotation-value-word-blocklist" in s))
-                    print "     ConfigMap " cm ": annotation-value-word-blocklist isn\047t set (recommended mitigation for CVE-2021-25742, Deployment Guide: ingress-nginx Controller Vulnerability Mitigation)"
+                    print tg("I", "ingress-settings") "     ConfigMap " cm ": annotation-value-word-blocklist isn\047t set (recommended mitigation for CVE-2021-25742, Deployment Guide: ingress-nginx Controller Vulnerability Mitigation)"
                 if (s["strict-validate-path-type"] == "false")
-                    print "     ConfigMap " cm ": strict-validate-path-type is false, no longer required by the SAS Viya platform (it can be reverted)"
+                    print tg("I", "ingress-settings") "     ConfigMap " cm ": strict-validate-path-type is false, no longer required by the SAS Viya platform (it can be reverted)"
             }' "$ucRoot/rules.tsv" | tee "$dir/s8"
-        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+        n8=$((n8 + $(ucCount "$dir/s8")))
     done
 
     [[ -n "$rId" ]] || return
@@ -2348,59 +2459,58 @@ function releaseReport {
         while IFS=$'\t' read -r v f; do [[ "$v" == 'f' && "$f" == site-config/* ]] && siteFiles+=("$f"); done < "$ucRoot/deploy-files"
 
         # Configuration files copied from examples that the release replaced
-        echo; echo "   Configuration files from older releases"
+        echo; ucLine C '' '' "   Configuration files from older releases"
         printf '%s\n' "${siteFiles[@]}" | LC_ALL=C awk -F '\t' -v id="$rId" -v usedFile="$ucRoot/used-files" "$ucAwkRel"'
             BEGIN { while ((getline l < usedFile) > 0) used[l] = 1 }
             FILENAME == ARGV[1] {
-                if ($1 != "exgone" || vnum($2) > vnum(substr(id, 3))) next
-                p = $3; sub(/^sas-bases\/examples\//, "", p); split(p, a, "/"); b = p; sub(/^.*\//, "", b)
-                r++; rb[r] = b; rc[r] = a[1]; rv[r] = $2; rp[r] = $3; rn[r] = $4; next
+                # Removed in a release of the same cadence (Stable or LTS), up to this release
+                if ($1 != "exgone" || substr($2, 1, 1) != substr(id, 1, 1) || vnum(substr($2, 3)) > vnum(substr(id, 3))) next
+                r++; rx[r] = $3; sub(/^sas-bases\/examples\//, "", rx[r]); ro[r] = $5; rv[r] = substr($2, 3); rp[r] = $3; rn[r] = $4; next
             }
             {
-                b = $0; sub(/^.*\//, "", b)
-                for (i = 1; i <= r; i++) if (rb[i] == b && index($0, rc[i])) {
-                    if ($0 in used) u[++nu] = "     - " $0 ": like " rp[i] ", replaced in " rv[i] (rn[i] != "" ? " by " rn[i] : "")
+                for (i = 1; i <= r; i++) if (fromex($0, rx[i], ro[i])) {
+                    if ($0 in used) u[++nu] = tg("F", "replaced-example", $0) "     - " $0 ": like " rp[i] ", replaced in " rv[i] (rn[i] != "" ? " by " rn[i] : "")
                     break
                 }
             }
             END {
                 for (i = 1; i <= nu; i++) print u[i]
-                if (!nu) print "     OK: none found"
+                if (!nu) print tg("O", "ok") "     OK: none found"
             }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
-        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+        n8=$((n8 + $(ucCount "$dir/s8")))
 
         # Patches and workloads targeting workloads removed or merged by the release
-        echo; echo "   Patches for workloads that no longer exist"
+        echo; ucLine C '' '' "   Patches for workloads that no longer exist"
         for f in "${usedList[@]}"; do [[ "$f" != sas-bases/* && ( "$f" == *.yaml || "$f" == *.yml ) ]] && patchFiles+=("$f"); done
         ucPatchTargets "${patchFiles[@]}" | tee "$dir/targets.tsv" | LC_ALL=C awk -F '\t' -v id="$rId" "$ucAwkRel"'
-            FILENAME == ARGV[1] { if ($1 == "pod" && vnum($2) <= vnum(substr(id, 3))) { r++; rv[r] = $2; rk[r] = $3; rn[r] = $4; rr[r] = $5 } next }
+            FILENAME == ARGV[1] { if ($1 == "pod" && upto($2, id)) { r++; rv[r] = substr($2, 3); rk[r] = $3; rn[r] = $4; rr[r] = $5 } next }
             {
                 for (i = 1; i <= r; i++) {
                     if (rk[i] != "*" && $2 != "" && rk[i] != $2) continue
                     if (rn[i] ~ /\*$/ ? index($3, substr(rn[i], 1, length(rn[i]) - 1)) == 1 : $3 == rn[i]) {
-                        print "     - " $1 ": " ($2 != "" ? $2 " " : "") $3 ", removed in " rv[i] (rr[i] != "-" ? " (now " rr[i] ")" : ""); f = 1; break
+                        print tg("F", "patch-of-removed-workload", $1) "     - " $1 ": " ($2 != "" ? $2 " " : "") $3 ", removed in " rv[i] (rr[i] != "-" ? " (now " rr[i] ")" : ""); f = 1; break
                     }
                 }
             }
-            END { if (!f) print "     OK: none found" }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
-        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+            END { if (!f) print tg("O", "ok") "     OK: none found" }' "$ucRoot/rules.tsv" - | tee "$dir/s8"
+        n8=$((n8 + $(ucCount "$dir/s8")))
     fi
 
     # Workloads in the cluster that the release removed
     if [[ -n "$cId" && -s "$dir/cluster" ]]; then
-        echo; echo "   Removed workloads still in the cluster"
+        echo; ucLine C '' '' "   Removed workloads still in the cluster"
         LC_ALL=C awk -F '\t' -v id="$cId" "$ucAwkRel"'
-            FILENAME == ARGV[1] { if ($1 == "pod" && vnum($2) <= vnum(substr(id, 3))) { r++; rv[r] = $2; rk[r] = $3; rn[r] = $4; rr[r] = $5 } next }
+            FILENAME == ARGV[1] { if ($1 == "pod" && upto($2, id)) { r++; rv[r] = substr($2, 3); rk[r] = $3; rn[r] = $4; rr[r] = $5 } next }
             $1 == "OBJ" && $2 ~ /^(Deployment|StatefulSet|DaemonSet|CronJob)$/ {
                 for (i = 1; i <= r; i++) {
                     if (rk[i] != "*" && rk[i] != $2) continue
                     if (rn[i] ~ /\*$/ ? index($4, substr(rn[i], 1, length(rn[i]) - 1)) == 1 : $4 == rn[i]) {
-                        print "     - " $2 " " $4 ": removed in " rv[i] (rr[i] != "-" ? " (now " rr[i] ")" : "") ", but still in the cluster (not pruned by the update?)"; f = 1; break
+                        print tg("F", "removed-workload") "     - " $2 " " $4 ": removed in " rv[i] (rr[i] != "-" ? " (now " rr[i] ")" : "") ", but still in the cluster (not pruned by the update?)"; f = 1; break
                     }
                 }
             }
-            END { if (!f) print "     OK: none found" }' "$ucRoot/rules.tsv" "$dir/cluster" | tee "$dir/s8"
-        n8=$((n8 + $(grep -c '^     - ' "$dir/s8")))
+            END { if (!f) print tg("O", "ok") "     OK: none found" }' "$ucRoot/rules.tsv" "$dir/cluster" | tee "$dir/s8"
+        n8=$((n8 + $(ucCount "$dir/s8")))
     fi
 
     # SAS Configurator for Open Source: its settings, compared with the examples of the releases in the upgrade checks
@@ -2414,6 +2524,28 @@ function releaseReport {
 # reports/upgrade-checks.txt: the update path from the release in the cluster to the release in $deploy (an update in
 # progress) or to the latest release known by the rules, and for every release on the way (also the ones an update
 # skips) what applies to this deployment and what to read. Uses the data of the assets validation report (sections 7, 8).
+# Facts of the deployment for the notewhen rules of the upgrade checks ("<name><TAB><value>"; kust: lines of the base
+# kustomization.yaml without comments). $1: the Viya namespace.
+function ucNoteFacts {
+    local ns="$1" f="$TEMPDIR/.get-k8s-info/environment/$1.tsv"
+    # Environment details (see envRecord)
+    [[ -n "$ns" && -f "$f" ]] && LC_ALL=C awk -F '\t' '
+        BEGIN { fact["cloudPlatform"] = "platform"; fact["deploymentMethod"] = "method"; fact["platformDatabase"] = "pg" }
+        $1 == "F" && ($3 in fact) && $5 != "" { print fact[$3] "\t" $5 }' "$f"
+    f="$TEMPDIR/kubernetes/$ns/json/casdeployments.json"
+    if [[ -n "$ns" && -f "$f" ]]; then
+        printf 'cas\t%s\ncasjson\t%s\n' "$(grep -q '"kind": "CASDeployment"' "$f" && echo yes || echo no)" "$f"
+    fi
+    f="$TEMPDIR/kubernetes/$ns/json/opendistroclusters.json"
+    [[ -n "$ns" && -f "$f" ]] && printf 'opensearch\t%s\n' "$(grep -q '"kind": "OpenDistroCluster"' "$f" && echo internal || echo none)"
+    f="$TEMPDIR/kubernetes/clusterwide/json/nodes.json"
+    [[ -f "$f" ]] && printf 'rhel7\t%s\n' "$(grep -qE '"osImage": *"Red Hat Enterprise Linux[^"]* 7\.' "$f" && echo 1 || echo 0)"
+    if [[ "$DEPLOYPATH" != 'unavailable' && -n "$DEPLOYPATH" && -f "$DEPLOYPATH/kustomization.yaml" ]]; then
+        printf 'deploy\t%s\n' "$DEPLOYPATH"
+        grep -v '^[[:space:]]*#' "$DEPLOYPATH/kustomization.yaml" | tr -d '\r' | sed 's/^/kust\t/'
+    fi
+    return 0
+}
 function upgradeChecksReport {
     local report="$TEMPDIR/reports/upgrade-checks.txt" dir="$ucRoot/deployed" aId aSrc cId cCm f field ref kdir ns
     ucInit
@@ -2436,6 +2568,8 @@ function upgradeChecksReport {
             ucSupportStatus "${cId:-$aId}" "${ucToday:-$(date -u +%Y-%m-%d)}" "$(awk -F '\t' '$1 != "ocp" { print $2 }' "$dir/k8s-data" 2> /dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')" \
                 "$(awk -F '\t' '$1 == "ocp" { print $2 }' "$dir/k8s-data" 2> /dev/null)" > "$dir/support"
     fi
+    # Facts for the notes (see ucNoteFacts)
+    ucNoteFacts "$(cat "$dir/ns" 2> /dev/null)" > "$dir/facts" 2>> "$logfile"
     # sas-bases directories referenced by the kustomization files, and the site-config files (used or not)
     : > "$dir/up-refs"; : > "$dir/up-site"
     if [[ -f "$ucRoot/deploy-files" ]]; then
@@ -2458,13 +2592,129 @@ function upgradeChecksReport {
         echo "(What's New critical changes and Deployment Notes). SAS supports updating a Stable release at most"
         echo "$(LC_ALL=C awk -F '\t' '$1 == "path" && $2 == "stable" { print $3 }' "$ucRoot/rules.tsv") releases ahead, and each Long-Term Support release in order (Versions in Standard Support and"
         echo "Update Paths). This is a first check from the data collected, not a replacement for the documentation."
-        LC_ALL=C awk -F '\t' -v c="$cId" -v a="$aId" -v asrc="$aSrc" -v ccm="$cCm" -v dir="$dir" -v nodeploy="$( [[ "$DEPLOYPATH" == 'unavailable' || -z "$DEPLOYPATH" ]] && echo 1)" -v several="$ucNsCandidates" "$ucAwkRel"'
+        echo "Each note shows whether it applies to this deployment and why: from the data collected and the instructions"
+        echo "of the note. Notes that can't be decided from the data are listed under 'Check manually'."
+        LC_ALL=C awk -F '\t' -v facts="$dir/facts" -v dfiles="$ucRoot/deploy-files" -v c="$cId" -v a="$aId" -v asrc="$aSrc" -v ccm="$cCm" -v dir="$dir" -v nodeploy="$( [[ "$DEPLOYPATH" == 'unavailable' || -z "$DEPLOYPATH" ]] && echo 1)" -v several="$ucNsCandidates" "$ucAwkRel"'
+            # A header line, and a line about the path
+            # A path ("<text>: <release> -> <release>") in the Upgrade path section: the releases on a line of their own
+            function pth(t,   i) { i = index(t, ": "); print tg("-P") t; if (!pths++) print "Upgrade path"
+                print "  " substr(t, 1, i); print "    " substr(t, i + 2) }
+            function hd(key, label, value) { return "\001U\t" key "\t" label "\t" value "\002" }
             function rd(f, arr,   l, n) { n = 0; while ((getline l < f) > 0) arr[++n] = l; close(f); return n }
             function hasv(v,   i) { for (i = 1; i <= nv; i++) if (vs[i] == v) return 1; return 0 }
             # The release of the range a rule of version v falls in (the first one at or after v)
             function bucket(v,   i) { for (i = 1; i <= nv; i++) if (vnum(vs[i]) >= vnum(v)) return vs[i]; return "" }
             function add(v, line) { out[v] = out[v] line "\n" }
             function addf(v, line) { add(v, line); fnd++ }
+            # Requirement checks of an update step (t: k8s, ocp, kust, ingress; st: 1 not met, 0 met, -1 unknown): the reason
+            # of the note about that requirement, else listed under Other findings
+            function req(v, t, st, line) { if (!((v, t) in rst) || st > rst[v, t]) rst[v, t] = st; rtx[v, t] = rtx[v, t] line "\n"; if (st == 1) fnd++ }
+            function filehas(f, str,   l, r) { r = 0; while ((getline l < f) > 0) if (index(l, str)) { r = 1; break } close(f); return r }
+            function joinor(a) { gsub(/\|/, " or ", a); return a }
+            function plain(t) { gsub(/\001[^\002]*\002/, "", t); gsub(/\n+$/, "", t); gsub(/(^|\n) +(- |OK: )?/, "\n", t); sub(/^\n/, "", t); gsub(/\n/, "\036", t); return t }
+            # Reasons are separated by \036: one line each in the text report, \034 in the records ("; " in the JSON files)
+            function flat(t) { gsub(/\036/, "; ", t); return t }
+            function recs(t) { gsub(/\036/, "\034", t); return t }
+            # The search strings of a rule as names: without the punctuation after the name, each one once
+            function names(a,   n, x, i, s, r) { n = split(a, x, "|"); r = ""; for (i = 1; i <= n; i++) { sub(/[,)]+$/, "", x[i]); if (!(x[i] in s)) { s[x[i]] = 1; r = r (r != "" ? " or " : "") x[i] } } return r }
+            # A note in the text report: title, link and reason
+            function notelines(title, url, why2,   n, x, i, s) {
+                s = "      - " title "\n" (url != "" ? "        " url "\n\n" : ""); n = split(why2, x, "\036")
+                for (i = 1; i <= n; i++) s = s "        " upfirst(x[i]) "\n"
+                return s }
+            # The other findings of a release: the records first, then the text: OK lines, then INFO and WARNING. Lines of
+            # type V are the text of the entry before them (the first one replaces its line, the others are details)
+            function others(o,   n, x, i, y, t, e, ty, tx2, det, seen, p, blank, some) {
+                n = split(o, x, "\n"); e = 0
+                for (i = 1; i <= n; i++) { if (x[i] == "") continue
+                    y = substr(x[i], 2, 1); t = substr(x[i], index(x[i], "\002") + 1)
+                    if (y == "V") { print "\001-" substr(x[i], 2); if (seen[e]++) det[e] = det[e] "      " t "\n"; else tx2[e] = t; continue }
+                    print "\001-" substr(x[i], 2); if (y == "D") continue
+                    sub(/^ +(- )?(OK: )?/, "", t); ty[++e] = y; tx2[e] = t }
+                print "  Other findings:"; some = 0; blank = 0
+                for (p = 1; p <= 2; p++) { if (p == 2 && some) blank = 1
+                    for (i = 1; i <= e; i++) { if ((ty[i] == "O") != (p == 1)) continue
+                        if (some && (blank || det[i] != "")) print ""
+                        print "    " (ty[i] == "O" ? "OK: " : (ty[i] == "F" && inprog ? "WARNING: " : "INFO: ")) tx2[i]; printf "%s", det[i]; some = 1; blank = (det[i] != "") } }
+            }
+            # A line of the text report only (see others)
+            function vw(t) { return "\n" tg("V") t }
+            # A condition of a notewhen rule for the release v (id): 1 true, 0 false, -1 unknown, 2 to check manually; why: the reason
+            function cond(c, v, id,   t, a, alt, nalt, i, j, l, p, str, hint, m, h, x) {
+                t = c; sub(/ .*$/, "", t); a = (index(c, " ") ? substr(c, index(c, " ") + 1) : ""); why = ""
+                if (t == "always") { why = "applies to every deployment"; return 1 }
+                if (t == "manual") { why = a; return 2 }
+                if (t == "cas") { if (fact["cas"] == "yes") { why = "CAS is deployed"; return 1 } if (fact["cas"] == "no") { why = "no CAS server (CASDeployment) in the namespace"; return 0 } why = "CAS deployments were not collected"; return -1 }
+                if (t == "casenv") { if (fact["casjson"] == "") { why = "CAS deployments were not collected"; return -1 } if (filehas(fact["casjson"], a)) { why = a " is set in the CAS deployment"; return 1 } why = a " is not set in the CAS deployment"; return 0 }
+                if (t == "ref" || t == "refsite" || t == "manualifref") {
+                    if (t == "manualifref") { hint = substr(a, index(a, " ") + 1); gsub(/; /, "\036", hint); sub(/ .*$/, "", a) }
+                    if (fact["deploy"] == "") { why = "$deploy not available"; return -1 }
+                    nalt = split(a, alt, "|")
+                    for (i = 1; i <= nkb; i++) for (j = 1; j <= nalt; j++) if (index(kb[i], alt[j]) && !(t == "refsite" && index(kb[i], "sas-bases/"))) {
+                        if (t == "manualifref") { why = hint; return 2 }
+                        l = kb[i]; gsub(/^[ \t-]+|[ \t]+$/, "", l); why = "kustomization.yaml: " l; return 1 }
+                    if (t == "manualifref") return 1
+                    why = "kustomization.yaml doesn\047t reference " (nalt > 3 ? "any of the files the note is about" : names(a) (t == "refsite" ? " outside sas-bases" : "")); return 0 }
+                if (t == "path" || t == "contains") {
+                    if (fact["deploy"] == "") { why = "$deploy not available"; return -1 }
+                    if (t == "contains") { str = substr(a, index(a, " ") + 1); sub(/ .*$/, "", a)
+                        if (!(a in dfile)) { why = "$deploy has no " a; return 0 }
+                        if (filehas(fact["deploy"] "/" a, str)) { why = a " has " str; return 1 } why = a " has no " str; return 0 }
+                    nalt = split(a, alt, "|"); for (j = 1; j <= nalt; j++) if ((alt[j] in dfile) || (alt[j] in ddir)) { why = "$deploy has " alt[j]; return 1 }
+                    why = "$deploy has no " joinor(a); return 0 }
+                if (t == "platform" && a == "openshift") { if (ov != "") { why = "OpenShift " ov; return 1 } if (mlist == "" && fact["platform"] == "") { why = "the platform is unknown"; return -1 }
+                    why = "the cluster isn\047t OpenShift" (fact["platform"] != "" ? ": " fact["platform"] : ""); return 0 }
+                if (t == "platform") { if (fact["platform"] == "") { why = "the cloud platform is unknown"; return -1 } why = "cloud platform: " fact["platform"]
+                    return (a == "aws" && fact["platform"] ~ /EKS|AWS|Amazon/) ? 1 : 0 }
+                if (t == "pg") { p = (fact["pg"] ~ /Internal/ ? "internal" : (fact["pg"] ~ /External/ ? "external" : "")); if (p == "") { why = "the location of PostgreSQL is unknown"; return -1 }
+                    why = fact["pg"]; sub(/^PostgreSQL - /, "", why); why = "PostgreSQL: " why; return index("," a ",", "," p ",") ? 1 : 0 }
+                if (t == "opensearch") { if (fact["opensearch"] == "internal") { why = "internal OpenSearch (OpenDistroCluster) in the namespace"; return 1 }
+                    if (fact["opensearch"] == "none") { why = "no internal OpenSearch (OpenDistroCluster) in the namespace"; return 0 } why = "OpenSearch was not collected"; return -1 }
+                if (t == "method") { m = fact["method"]
+                    if (m ~ /Operator/) { why = "deployed with the SAS Deployment Operator"; return 0 }
+                    if (m == "") { why = "the deployment method is unknown"; return -1 }
+                    if (m ~ /orchestration/) { why = "deployment method: " m " (Kubernetes commands or sas-orchestration)"; return -1 }
+                    why = "deployment method: " m; return 1 }
+                if (t == "workload") { if (nobj == 0) { why = "the workloads were not collected"; return -1 } nalt = split(a, alt, "|")
+                    for (i = 1; i <= nobj; i++) { split(objl[i], x, "\t"); if (x[1] != "OBJ" || x[2] !~ /^(Deployment|StatefulSet|DaemonSet|CronJob)$/) continue
+                        for (j = 1; j <= nalt; j++) if (alt[j] ~ /\*$/ ? index(x[4], substr(alt[j], 1, length(alt[j]) - 1)) == 1 : x[4] == alt[j]) { why = x[2] " " x[4] " is in the cluster"; return 1 } }
+                    why = "no " joinor(a) " in the cluster"; return 0 }
+                if (t == "requirement") {
+                    if (a == "k8s" && ov != "") { why = "OpenShift " ov ": see the OpenShift note"; return 0 }
+                    if (a == "ocp" && ov == "") { why = "the cluster isn\047t OpenShift" (fact["platform"] != "" ? ": " fact["platform"] : ""); return 0 }
+                    if (a == "kust" && fact["method"] ~ /Operator/) { why = "deployed with the SAS Deployment Operator (it uses the Kustomize delivered with the release)"
+                        # Kustomize on this machine is not used: not a finding
+                        h = v; if (!((h, a) in rst)) for (i = 1; i <= nh; i++) if (vnum(substr(hop[i], 3)) >= vnum(v)) { h = substr(hop[i], 3); break }
+                        if (((h, a) in rst) && !((h, a) in rused)) { rused[h, a] = 1; if (rst[h, a] == 1) fnd-- }
+                        return 0 }
+                    # A release in between: the requirement of the update step that includes it
+                    h = v; if (!((h, a) in rst)) for (i = 1; i <= nh; i++) if (vnum(substr(hop[i], 3)) >= vnum(v)) { h = substr(hop[i], 3); break }
+                    if (!((h, a) in rst)) { why = "not checked"; return -1 }
+                    rused[h, a] = 1; why = plain(rtx[h, a]) (h != v ? " (update step " h ")" : ""); return (rst[h, a] == 1 ? 1 : (rst[h, a] == 0 ? 0 : -1)) }
+                if (t == "ingress" || t == "nginxmin") {
+                    if (ni == 0) { why = "no ingress controller was found"; return -1 }
+                    for (i = 1; i <= ni; i++) { split(ing[i], x, "\t"); if (x[1] != "nginx") continue
+                        why = "ingress-nginx " x[2] " (namespace " x[3] ")"
+                        if (t == "nginxmin" && semver(x[2]) < semver(a)) { why = why ", earlier than " a; return 0 } return 1 }
+                    why = "the ingress controller is Contour"; return 0 }
+                if (t == "pods") { if (podhit[v] != "") { why = podhit[v]; return 1 }
+                    why = "none of the removed or merged workloads are in the cluster" (fact["deploy"] != "" ? " or patched in $deploy" : ""); return 0 }
+                if (t == "rhel7") { if (fact["rhel7"] == "1") { why = "a node runs Red Hat Enterprise Linux 7"; return 1 } if (fact["rhel7"] == "0") { why = "no node runs Red Hat Enterprise Linux 7"; return 0 } why = "the nodes were not collected"; return -1 }
+                why = "unknown condition " t; return -1
+            }
+            # Verdict of a note of the release v (id): yes, check or no, and vwhy (the reason)
+            # The rule of a title can be for the note of a product: "<title> @ <product>"
+            function verdict(v, id, title, prod,   i, q, r, n, cs, j, st, yes, man, unk) {
+                r = ""; for (i = 1; i <= nnw; i++) { split(nw[i], q, "\t"); if ((q[3] == title || q[3] == title " @ " prod) && index("," q[2] ",", "," id ",")) { r = q[4]; break } }
+                if (r == "") { vwhy = "no rule for this note in this get-k8s-info version: read it"; return "check" }
+                n = split(r, cs, / && /); yes = ""; man = ""; unk = ""
+                for (j = 1; j <= n; j++) { st = cond(cs[j], v, id)
+                    if (st == 0) { vwhy = why; return "no" }
+                    if (st == 2) man = man (man != "" ? "\036" : "") why
+                    else if (st == -1) unk = unk (unk != "" ? "\036" : "") why
+                    else if (why != "") yes = yes (yes != "" ? "\036" : "") why }
+                if (man != "" || unk != "") { vwhy = man (man != "" && unk != "" ? "\036" : "") unk (yes != "" ? " (" flat(yes) ")" : ""); return "check" }
+                vwhy = yes; return "yes" }
             # SAS Configurator for Open Source example: value of a setting in the release of order sq (NONE: not in it)
             function exval(sq, k,   r) { for (r = 1; r <= npc; r++) if (pck[r] == k && inranges(sq, pcr[r])) return pcv[r]; return NONE }
             function have_ex(sq,   r) { for (r = 1; r <= npc; r++) if (inranges(sq, pcr[r])) return 1; return 0 }
@@ -2480,39 +2730,45 @@ function upgradeChecksReport {
                 else if ($1 == "ocp") ocp[$2] = $3
                 else if ($1 == "kust") kust[$2] = $3
                 else if ($1 == "path") maxstep[$2] = $3
+                else if ($1 == "page") pageurl[$2] = $3
+                else if ($1 == "notewhen") nw[++nnw] = $0
                 else { rule[++nr] = $0 }
             }
             END {
-                print ""; print "Release in the cluster: " (c != "" ? relname(c) " (ConfigMap " ccm ")" : "unknown")
-                print "Release in $deploy:     " (a != "" ? relname(a) " (" asrc ")" : (nodeploy ? "not available" : "unknown"))
-                if (c == "" && several > 1) print "Several Viya namespaces were collected: the release of the cluster can\047t be chosen without $deploy."
-                print "Rules known up to:      " relname(byseq[maxseq])
-                while ((getline l < (dir "/support")) > 0) { split(l, x, "\t"); printf "%-24s%s\n", (x[1] != "" ? x[1] ":" : ""), x[2] }
+                l = (c != "" ? relname(c) " (ConfigMap " ccm ")" : "unknown"); print ""; print hd("clusterRelease", "Release in the cluster", l) "Release in the cluster: " l
+                l = (a != "" ? relname(a) " (" asrc ")" : (nodeploy ? "not available" : "unknown")); print hd("deployRelease", "Release in $deploy", l) "Release in $deploy:     " l
+                if (c == "" && several > 1) print tg("P") "Several Viya namespaces were collected: the release of the cluster can\047t be chosen without $deploy."
+                l = relname(byseq[maxseq]); print hd("rulesUpTo", "get-k8s-info rules", l) "get-k8s-info rules:     up to " l
+                while ((getline l < (dir "/support")) > 0) { split(l, x, "\t"); if (x[1] != "") lb = x[1]; printf "%s%-24s%s\n", hd(tolower(lb), lb, x[2]), (x[1] != "" ? x[1] ":" : ""), x[2] }
                 cur = (c != "" ? c : a)
-                if (cur == "" || !(cur in seq)) { print ""; print "Skipped: the release " (cur != "" ? relname(cur) " isn\047t in the rules of this get-k8s-info version" : "couldn\047t be determined") "."; exit }
+                if (cur == "" || !(cur in seq)) { print ""; print tg("P") "Skipped: the release " (cur != "" ? relname(cur) " isn\047t in the rules of this get-k8s-info version" : "couldn\047t be determined") "."; exit }
                 cad = substr(cur, 1, 1)
                 # Target: the release in $deploy when newer (update in progress), else the latest release of the cadence
                 if (a != "" && c != "" && (a in seq) && seq[a] > seq[cur]) { tgt = a; inprog = 1 }
                 else if (cad == "S") tgt = sl[ns]; else tgt = ll[nl]
                 print ""
-                if (a != "" && c != "" && (a in seq) && seq[a] < seq[c]) print "Note: $deploy has an older release than the cluster: is it the $deploy used for this deployment?"
-                if (tgt == cur) { print "The cluster runs the latest release known by these rules (" relname(cur) "): no update checks."; exit }
-                print (inprog ? "Update in progress (or not applied): " : "Update to the latest release known: ") relname(cur) " -> " relname(tgt)
+                if (a != "" && c != "" && (a in seq) && seq[a] < seq[c]) print tg("P") "Note: $deploy has an older release than the cluster: is it the $deploy used for this deployment?"
+                if (tgt == cur) { print tg("P") "The cluster runs the latest release known by these rules (" relname(cur) "): no update checks."; exit }
+                print tx("from", relname(cur)); print tx("to", relname(tgt)); print tx("updateInProgress", inprog + 0)
+                if (inprog) pth("Update in progress (or not applied): " relname(cur) " -> " (substr(tgt, 1, 1) == cad ? substr(tgt, 3) : relname(tgt)))
                 # Update path: steps of at most maxstep releases in the cadence (LTS: each release)
                 if (substr(tgt, 1, 1) == cad) {
                     n = 0; if (cad == "S") for (i = 1; i <= ns; i++) list[++n] = sl[i]; else for (i = 1; i <= nl; i++) list[++n] = ll[i]
                     for (i = 1; i <= n; i++) { if (list[i] == cur) ic = i; if (list[i] == tgt) it = i }
                     step = (cad == "S" ? maxstep["stable"] : maxstep["lts"]) + 0; if (step < 1) step = 1
                     path = relname(cur); nh = 0
-                    for (i = ic; i < it; ) { i = (i + step < it ? i + step : it); hop[++nh] = list[i]; path = path " -> " substr(list[i], 3) }
-                    print "Supported update path: " path
-                    if (inprog && it - ic > step) { print "- The update from " relname(cur) " to " relname(tgt) " isn\047t a supported path: update to each release of the path in order"; fnd++ }
+                    for (i = ic; i < it; ) { i = (i + step < it ? i + step : it); hop[++nh] = list[i]; print tx("step", relname(list[i])); path = path " -> " substr(list[i], 3) }
+                    l = " (" nh (nh == 1 ? " step" : " steps") "): " path
+                    if (!inprog) pth("Update path to the latest release known" l); else if (nh > 1) pth("Supported update path" l)
+                    if (inprog && it - ic > step) { print tg("F", "unsupported-update-path") "  - The update from " relname(cur) " to " relname(tgt) " isn\047t a supported path: update to each release of the path in order"; fnd++ }
                 } else {
-                    nh = 1; hop[1] = tgt
-                    print "Switching cadence: check the supported paths in Versions in Standard Support and Update Paths."
+                    # Switching between Stable and LTS is a different process, with its own rules
+                    print tg("P") "  Switching cadence (" relname(cur) " -> " relname(tgt) "): see Versions in Standard Support and Update Paths."
+                    print ""; print "Total: " (fnd + 0) " finding(s)"; exit
                 }
-                # Releases (versions) on the way, in order
-                for (i = 1; i <= maxseq; i++) { v = substr(byseq[i], 3); if (vnum(v) > vnum(substr(cur, 3)) && vnum(v) <= vnum(substr(tgt, 3)) && !hasv(v)) vs[++nv] = v }
+                # Releases of the cadence on the way, in order (Stable and LTS are separate paths: an LTS update shows only
+                # LTS releases, with the changes since the previous LTS release)
+                for (i = ic + 1; i <= it; i++) vs[++nv] = substr(list[i], 3)
                 for (i = 1; i <= nh; i++) ishop[substr(hop[i], 3)] = hop[i]
                 # Data of this deployment
                 nk = rd(dir "/k8s-data", kd); delete minors; mlist = ""
@@ -2522,108 +2778,135 @@ function upgradeChecksReport {
                 ni = rd(dir "/ingress-versions", ing)
                 nrf = rd(dir "/up-refs", refs); nsf = rd(dir "/up-site", site); ntg = rd(dir "/targets.tsv", tgs); npy = rd(dir "/pyfiles", pyf)
                 nobj = rd(dir "/cluster", objl)
+                # Facts for the notes, and the files of $deploy (paths and their directories)
+                while ((getline l < facts) > 0) { split(l, x, "\t"); if (x[1] == "kust") kb[++nkb] = substr(l, 6); else fact[x[1]] = x[2] }
+                close(facts)
+                if (fact["deploy"] != "") { while ((getline l < dfiles) > 0) { split(l, x, "\t"); dfile[x[2]] = 1; p = x[2]; while (sub(/\/[^\/]*$/, "", p)) ddir[p] = 1 } close(dfiles) }
                 # Kubernetes, Kustomize and ingress at each update step
                 for (h = 1; h <= nh; h++) {
                     id = hop[h]; v = substr(id, 3)
                     # Red Hat OpenShift: SAS supports OpenShift versions
                     if (ov != "") {
-                        if (!(id in ocp)) add(v, "     No OpenShift requirement known for " relname(id))
-                        else if (!index(" " ocp[id] " ", " " ov " ")) addf(v, "     - OpenShift " ov " in the cluster isn\047t supported by " relname(id) " (" ocp[id] "): upgrade OpenShift first")
-                        else add(v, "     OK: OpenShift " ov " (supported: " ocp[id] ")")
+                        if (!(id in ocp)) req(v, "ocp", -1, tg("I", "openshift-version") "     No OpenShift requirement known for " relname(id))
+                        else if (!index(" " ocp[id] " ", " " ov " ")) req(v, "ocp", 1, tg("F", "openshift-version") "     - OpenShift " ov " in the cluster isn\047t supported by " relname(id) " (" ocp[id] "): upgrade OpenShift first")
+                        else req(v, "ocp", 0, tg("O", "openshift-version") "     OK: OpenShift " ov " (supported: " ocp[id] ")")
                     }
-                    else if (!(id in k8s)) add(v, "     No Kubernetes requirement known for " relname(id))
+                    else if (!(id in k8s)) req(v, "k8s", -1, tg("I", "kubernetes-version") "     No Kubernetes requirement known for " relname(id))
                     else {
                         split(k8s[id], s, " "); delete ok; for (i in s) ok[s[i]] = 1; bad = ""
                         nm = split(mlist, ml, ", "); for (m = 1; m <= nm; m++) if (!(ml[m] in ok)) bad = bad (bad == "" ? "" : ", ") ml[m]
-                        if (mlist == "") add(v, "     Kubernetes supported: " k8s[id] " (the cluster version is unknown)")
-                        else if (bad != "") addf(v, "     - Kubernetes " bad " in the cluster isn\047t supported by " relname(id) " (" k8s[id] "): upgrade Kubernetes first")
-                        else add(v, "     OK: Kubernetes " mlist " (supported: " k8s[id] ")")
+                        if (mlist == "") req(v, "k8s", -1, tg("I", "kubernetes-version") "     Kubernetes supported: " k8s[id] " (the cluster version is unknown)")
+                        else if (bad != "") req(v, "k8s", 1, tg("F", "kubernetes-version") "     - Kubernetes " bad " in the cluster isn\047t supported by " relname(id) " (" k8s[id] "): upgrade Kubernetes first")
+                        else req(v, "k8s", 0, tg("O", "kubernetes-version") "     OK: Kubernetes " mlist " (supported: " k8s[id] ")")
                     }
                     if (id in kust) { kreq = kust[id]; gsub(/ /, " or ", kreq)
-                        if (kv != "" && index(" " kust[id] " ", " " kv " ") == 0) addf(v, "     - Kustomize " kreq " required (manual deployments); Kustomize " kv " on the machine where get-k8s-info ran")
-                        else add(v, "     Kustomize " kreq " (manual deployments)" (kv != "" ? ": OK, Kustomize " kv " on this machine" : ""))
+                        if (kv != "" && index(" " kust[id] " ", " " kv " ") == 0) req(v, "kust", 1, tg("F", "kustomize-version") "     - Kustomize " kreq " required (manual deployments); Kustomize " kv " on the machine where get-k8s-info ran")
+                        else if (kv != "") req(v, "kust", 0, tg("O", "kustomize-version") "     OK: Kustomize " kv " on this machine (" kreq " required for manual deployments)")
+                        else req(v, "kust", -1, tg("I", "kustomize-version") "     Kustomize " kreq " required for manual deployments")
                     }
                     for (i = 1; i <= ni; i++) {
                         split(ing[i], x, "\t"); mn = ""
                         for (r = 1; r <= nr; r++) { split(rule[r], q, "\t")
-                            if (x[1] == "nginx" && q[1] == "nginxmin" && vnum(q[2]) <= vnum(v) && semver(q[3]) > semver(mn)) mn = q[3]
-                            if (x[1] == "contour" && q[1] == "contourmin" && vnum(q[2]) <= vnum(v) && semver(q[3]) > semver(mn)) mn = q[3] }
+                            if (x[1] == "nginx" && q[1] == "nginxmin" && upto(q[2], id) && semver(q[3]) > semver(mn)) mn = q[3]
+                            if (x[1] == "contour" && q[1] == "contourmin" && upto(q[2], id) && semver(q[3]) > semver(mn)) mn = q[3] }
                         name = (x[1] == "nginx" ? "ingress-nginx" : "Contour")
-                        if (mn != "" && semver(x[2]) < semver(mn)) addf(v, "     - " name " " x[2] " (namespace " x[3] "); " relname(id) " requires " mn " or later")
-                        else if (mn != "") add(v, "     OK: " name " " x[2] " (requires " mn " or later)")
+                        if (mn != "" && semver(x[2]) < semver(mn)) req(v, "ingress", 1, tg("F", "ingress-version") "     - " name " " x[2] " (namespace " x[3] "); " relname(id) " requires " mn " or later")
+                        else if (mn != "") req(v, "ingress", 0, tg("O", "ingress-version") "     OK: " name " " x[2] " (requires " mn " or later)")
                     }
                 }
                 # Rules of the releases on the way
                 for (r = 1; r <= nr; r++) {
                     split(rule[r], q, "\t"); if (q[1] !~ /^(refgone|exgone|pod|nginxretired)$/) continue
-                    if (vnum(q[2]) <= vnum(substr(cur, 3)) || vnum(q[2]) > vnum(substr(tgt, 3))) continue
-                    v = bucket(q[2]); if (v == "") continue
-                    if (q[1] == "refgone") for (i = 1; i <= nrf; i++) { split(refs[i], x, "\t"); if (x[2] == q[3]) addf(v, "     - " x[1] " references " q[3] ", which this release removes (see the Deployment Notes)") }
+                    # Rules of the releases of the cadence (Stable and LTS rules are separate)
+                    if (substr(q[2], 1, 1) != cad) continue; qv = substr(q[2], 3)
+                    if (vnum(qv) <= vnum(substr(cur, 3)) || vnum(qv) > vnum(substr(tgt, 3))) continue
+                    v = bucket(qv); if (v == "") continue
+                    if (q[1] == "refgone") for (i = 1; i <= nrf; i++) { split(refs[i], x, "\t"); if (x[2] == q[3]) addf(v, tg("F", "removed-from-sas-bases", x[1]) "     - " x[1] " references " q[3] ", which this release removes (see the Deployment Notes)") }
                     if (q[1] == "exgone") {
-                        p = q[3]; sub(/^sas-bases\/examples\//, "", p); split(p, cp, "/"); b = p; sub(/^.*\//, "", b)
-                        for (i = 1; i <= nsf; i++) { split(site[i], x, "\t"); fb = x[1]; sub(/^.*\//, "", fb)
-                            if (fb == b && index(x[1], cp[1])) {
-                                if (x[2] == 1) addf(v, "     - " x[1] ": the example it comes from (" q[3] ") is replaced" (q[4] != "" ? " by " q[4] : "") ": new configuration format")
-                                else add(v, "     " x[1] " (not used by the deployment): its example is replaced" (q[4] != "" ? " by " q[4] : ""))
+                        p = q[3]; sub(/^sas-bases\/examples\//, "", p)
+                        for (i = 1; i <= nsf; i++) { split(site[i], x, "\t")
+                            if (fromex(x[1], p, q[5])) {
+                                if (x[2] == 1) addf(v, tg("F", "replaced-example", x[1]) "     - " x[1] ": the example it comes from (" q[3] ") is replaced" (q[4] != "" ? " by " q[4] : "") ": new configuration format" \
+                                    vw(x[1]) vw("The example it comes from is replaced" (q[4] != "" ? " by " q[4] : "") ": new configuration format") vw(q[3]))
+                                else add(v, tg("I", "replaced-example", x[1]) "     " x[1] " (not used by the deployment): its example is replaced" (q[4] != "" ? " by " q[4] : ""))
                             }
                         }
                     }
                     if (q[1] == "pod") {
                         for (i = 1; i <= ntg; i++) { split(tgs[i], x, "\t")
                             if ((q[3] == "*" || x[2] == "" || x[2] == q[3]) && (q[4] ~ /\*$/ ? index(x[3], substr(q[4], 1, length(q[4]) - 1)) == 1 : x[3] == q[4]))
-                                addf(v, "     - " x[1] " targets " x[3] ", which this release removes" (q[5] != "-" ? " (merged into " q[5] "): patch the new workload instead" : "")) }
+                                { addf(v, tg("F", "patch-of-removed-workload", x[1]) "     - " x[1] " targets " x[3] ", which this release removes" (q[5] != "-" ? " (merged into " q[5] "): patch the new workload instead" : "")); podhit[v] = podhit[v] (podhit[v] != "" ? "\036" : "") x[1] " patches " x[3] } }
                         for (i = 1; i <= nobj; i++) { split(objl[i], x, "\t")
                             if (x[1] == "OBJ" && x[2] ~ /^(Deployment|StatefulSet|DaemonSet|CronJob)$/ && (q[3] == "*" || x[2] == q[3]) && (q[4] ~ /\*$/ ? index(x[4], substr(q[4], 1, length(q[4]) - 1)) == 1 : x[4] == q[4]))
-                                add(v, "     " x[2] " " x[4] " is removed by this release" (q[5] != "-" ? " (merged into " q[5] ")" : "") ": tuning or monitoring of it changes") }
+                                { add(v, tg("I", "removed-workload") "     " x[2] " " x[4] " is removed by this release" (q[5] != "-" ? " (merged into " q[5] ")" : "") ": tuning or monitoring of it changes"); podhit[v] = podhit[v] (podhit[v] != "" ? "\036" : "") x[2] " " x[4] " is in the cluster" } }
                     }
-                    if (q[1] == "nginxretired") for (i = 1; i <= ni; i++) { split(ing[i], x, "\t"); if (x[1] == "nginx") add(v, "     ingress-nginx is retired by the Kubernetes community: SAS supports replacing it with Contour") }
+                    if (q[1] == "nginxretired") for (i = 1; i <= ni; i++) { split(ing[i], x, "\t"); if (x[1] == "nginx") add(v, tg("I", "ingress-nginx-retired") "     ingress-nginx is retired by the Kubernetes community: SAS supports replacing it with Contour") }
                 }
                 # SAS Configurator for Open Source: settings of the example that change on the way, with the value of this deployment
                 # (the global.*enabled switches are set by every deployment that uses it: not compared)
                 if (npy) for (r = 1; r <= nr; r++) { split(rule[r], q, "\t"); if (q[1] == "pycfg") { npc++; pck[npc] = q[2]; pcr[npc] = q[3]; pcv[npc] = q[4]; if (!(q[2] in pks)) { pks[q[2]] = 1; pko[++npk] = q[2] } } }
                 nmy = rd(dir "/py-mine", myl); for (i = 1; i <= nmy; i++) { split(myl[i], x, "\t"); mine[x[2]] = x[3] }
                 if (npy) for (i = 1; i <= nv; i++) {
-                    id = ((("S:" vs[i]) in seq) ? "S:" vs[i] : "L:" vs[i]); prev = ""
+                    # Compared with the previous release of the path (the release of the cluster for the first one)
+                    id = cad ":" vs[i]; prev = ""
                     if (!have_ex(seq[id])) continue
-                    for (j = seq[id] - 1; j >= 1 && prev == ""; j--) if (have_ex(j)) prev = j
+                    for (j = ic + i - 1; j >= 1 && prev == ""; j--) if (have_ex(seq[list[j]])) prev = seq[list[j]]
                     if (prev == "") continue
-                    lines = ""
+                    lines = ""; vl = ""
                     for (r = 1; r <= npk; r++) {
                         k = pko[r]; if (k ~ /^global\..*enabled$/) continue
                         o = exval(prev, k); n = exval(seq[id], k); if (o == n) continue
                         my = ((k in mine) ? "this deployment: " redact(mine[k]) : "not set in this deployment")
-                        if (n == NONE) lines = lines "         " k ": removed from the example (" my ")\n"
-                        else if (o == NONE) lines = lines "         " k ": new in the example: " redact(n) " (" my ")\n"
+                        md2 = vw("  this deployment: " ((k in mine) ? redact(mine[k]) (mine[k] == n ? " (same as the new example)" : "") : "not set"))
+                        if (n == NONE) vl = vl vw(k " (removed from the example)") md2
+                        else if (o == NONE) vl = vl vw(k " (new in the example)") md2 ((k in mine) && mine[k] == n ? "" : vw("  new example:     " redact(n)))
+                        else if (k !~ /(pip_install_packages|pip_r_packages|^default_r\.packages)$/) vl = vl vw(k) md2 ((k in mine) && mine[k] == n ? "" : vw("  new example:     " redact(n)))
+                        if (n == NONE) lines = lines tg("D") "         " k ": removed from the example (" my ")\n"
+                        else if (o == NONE) lines = lines tg("D") "         " k ": new in the example: " redact(n) " (" my ")\n"
                         else if (k ~ /(pip_install_packages|pip_r_packages|^default_r\.packages)$/) {
                             ad = only(n, o); rm = only(o, n); miss = ((k in mine) ? only(ad, mine[k]) : "")
                             if (ad == "" && rm == "") continue
-                            lines = lines "         " k ":" (ad != "" ? " the example adds" ad ";" : "") (rm != "" ? " the example removes" rm ";" : "") \
+                            vl = vl vw(k) (ad != "" ? vw("  the example adds:" ad) : "") (rm != "" ? vw("  the example removes:" rm) : "") \
+                                ((k in mine) ? (miss != "" ? vw("  not in this deployment:" miss) : (ad != "" ? vw("  this deployment has them") : "")) : vw("  this deployment: not set"))
+                            lines = lines tg("D") "         " k ":" (ad != "" ? " the example adds" ad ";" : "") (rm != "" ? " the example removes" rm ";" : "") \
                                 ((k in mine) ? (miss != "" ? " not in this deployment:" miss : " this deployment has them") : " not set in this deployment") "\n"
-                        } else lines = lines "         " k ": example " redact(o) " -> " redact(n) " (" my ")\n"
+                        } else lines = lines tg("D") "         " k ": example " redact(o) " -> " redact(n) " (" my ")\n"
                     }
-                    if (lines != "") add(vs[i], "     The SAS Configurator for Open Source example (change-configuration.yaml) changes:\n" substr(lines, 1, length(lines) - 1))
+                    if (lines != "") add(vs[i], tg("I", "open-source-configurator") "     The SAS Configurator for Open Source example (change-configuration.yaml) changes:\n" substr(lines, 1, length(lines) - 1) vw("The SAS Configurator for Open Source example (change-configuration.yaml) changes") vl)
                 }
-                # Notes to read
-                for (r = 1; r <= nr; r++) { split(rule[r], q, "\t"); if (q[1] == "note" && hasv(q[2])) note[q[2], q[3]] = note[q[2], q[3]] "       " q[4] "\n" }
+                # Each release: the notes of its cadence with their verdict, then the other findings
+                split("critical before after", kname, " "); kidx["C"] = 1; kidx["B"] = 2; kidx["A"] = 3
                 for (i = 1; i <= nv; i++) {
-                    v = vs[i]; print ""
-                    print "Release " v ((v in ishop) ? " (update step: " relname(ishop[v]) ")" : " (changes included in the next update step)")
-                    if (out[v] != "") { print "   This deployment:"; printf "%s", out[v] }
-                    if ((v, "C") in note) { print "   Critical changes (What\047s New):"; printf "%s", note[v, "C"] }
-                    if ((v, "B") in note) { print "   Before deployment commands (Deployment Notes):"; printf "%s", note[v, "B"] }
-                    if ((v, "A") in note) { print "   After deployment commands (Deployment Notes):"; printf "%s", note[v, "A"] }
-                    if (out[v] == "" && !((v, "C") in note) && !((v, "B") in note) && !((v, "A") in note)) print "   Nothing known for this release"
+                    v = vs[i]; nid = cad ":" v; delete vtxt; delete vkind; print ""
+                    l = ((v in ishop) ? "update step: " relname(ishop[v]) : "changes included in the next update step")
+                    print "\001R\t" v "\t" ((v in ishop) ? 1 : 0) "\t" l "\002Release " v " (" l ")"
+                    for (k = 1; k <= 3; k++) for (r = 1; r <= nr; r++) { split(rule[r], q, "\t")
+                        if (q[1] != "note" || q[2] != nid || kidx[q[3]] != k) continue
+                        vd = verdict(v, nid, q[4], q[6]); u = ((q[5] in pageurl) ? pageurl[q[5]] : "")
+                        l = q[4] (q[6] != "" ? " (" q[6] ")" : ""); gsub(/[\t\002]/, " ", vwhy); cnt[vd]++
+                        # By verdict, then by kind
+                        vtxt[vd] = vtxt[vd] "\001-N\t" kname[k] "\t" l "\t" (vd == "yes" ? "applies" : (vd == "check" ? "check" : "not-applicable")) "\t" recs(vwhy) "\t" u "\002\n" \
+                            (vtxt[vd] != "" ? "\n" : "") (vkind[vd] != k ? "    [" kname[k] "]\n" : "") notelines(l, u, vwhy); vkind[vd] = k }
+                    any = 0; split("yes check no", vds, " "); split("Applies to this deployment|Check manually|Doesn\047t apply", vhd, "|")
+                    for (k = 1; k <= 3; k++) if (vtxt[vds[k]] != "") { if (any++) print ""; print "  " vhd[k] ":"; printf "%s", vtxt[vds[k]] }
+                    o = ""; split("k8s ocp kust ingress", rq, " "); for (k = 1; k <= 4; k++) if (((v, rq[k]) in rtx) && !((v, rq[k]) in rused)) o = o rtx[v, rq[k]]
+                    o = o out[v]
+                    if (o != "") { if (any++) print ""; others(o) }
+                    if (!any) print "  Nothing known for this release"
                 }
-                print ""; print "Total: " (fnd + 0) " finding(s)"
+                print ""; print "Total: " (fnd + 0) " finding(s); notes: " (cnt["yes"] + 0) " apply, " (cnt["check"] + 0) " to check manually, " (cnt["no"] + 0) " don\047t apply"
             }' "$ucRoot/rules.tsv"
-    } > "$report" 2>> $logfile
+    } > "$dir/upgrade-checks.tagged" 2>> $logfile
+    mkdir -p "$TEMPDIR/.get-k8s-info/records"
+    ucReportSplit upgrade-checks "$dir/upgrade-checks.tagged" "$report" "$TEMPDIR/.get-k8s-info/records/upgrade-checks.tsv"
+    ucReportJson upgrade-checks
 }
 # Findings "<file><TAB><finding>" (stdin, grouped by file) as report entries
 function ucReportByFile {
     local f finding prev='' lines=()
     while IFS=$'\t' read -r f finding || [[ ${#lines[@]} -gt 0 ]]; do
         if [[ "$f" != "$prev" && ${#lines[@]} -gt 0 ]]; then
-            { echo "   $prev"; printf '     - %s\n' "${lines[@]}"; } | ucReportEntry "$prev"
+            { ucLine C '' '' "   $prev"; printf '%s\n' "${lines[@]}" | ucLines F placeholder "$prev" '     - '; } | ucReportEntry "$prev"
             lines=()
         fi
         [[ -n "$f" ]] || break
@@ -3118,16 +3401,241 @@ function removeSensitiveDataFiles {
         fi
     done
 }
+# --- Master report: reports/get-k8s-info-report.md and reports/json/get-k8s-info-report.json --------------------------
+# One view of the reports of the bundle: the findings of the assets validation and upgrade checks reports, the
+# environment details of each Viya namespace, and links to the other reports. Built from the records of these reports
+# (see ucReportSplit and envRecord), never from their text; the format of the JSON files is in docs/report-format.md.
+# shellcheck disable=SC2016  # an awk program: $ is awk's
+# Environment details of a namespace (see envRecord) as records of the master report: E <namespace> <group> <label> <value> <key>
+ucEnvAwk='
+FNR == 1 { ns = FILENAME; sub(/\.tsv$/, "", ns); sub(/^.*\//, "", ns) }
+{ n = split($0, q, "\t"); grp = (q[2] == "kubernetes" ? "Kubernetes Cluster" : "Viya Environment") }
+q[1] == "F" { v = q[5]; sub(/^ +/, "", v); sub(/ +$/, "", v); if (q[4] != "") last = q[4]; if (v != "") print "E\t" ns "\t" grp "\t" last "\t" v "\t" q[3] }
+q[1] == "L" { print "E\t" ns "\t" grp "\t\t" q[4] "\t" q[3] }
+'
+# Escaping and the JSON and Markdown writers ($1: records file). Values come from the cluster and $deploy: JSON
+# strings are escaped (quotes, backslashes, control characters), and Markdown text is escaped so that a value can't
+# add HTML, links or formatting.
+ucMasterOut='
+function jstr(s,   r, i, c) {
+    gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s); gsub(/[\035\036]/, "\\n", s); gsub(/\034/, "; ", s); gsub(/\t/, "\\t", s)
+    r = ""; for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); if (c < " ") r = r sprintf("\\u%04x", ord[c]); else r = r c }
+    return "\"" r "\""
+}
+# Markdown: no HTML (< and &), no code, emphasis, links or table cells from a value; the rest stays readable as text
+function md(s,   r, i, c) {
+    gsub(/\\/, "\\\\", s); gsub(/&/, "\\&amp;", s); gsub(/</, "\\&lt;", s)
+    gsub(/[`*\[\]|]/, "\\\\&", s)
+    r = ""; for (i = 1; i <= length(s); i++) { c = substr(s, i, 1); r = r (c >= " " ? c : (c == "\035" ? " " : "")) }
+    return r
+}
+BEGIN { for (i = 1; i < 32; i++) ord[sprintf("%c", i)] = i; FS = "\t" }
+'
+# reports/json/<report>.json from the records of a report ($1: assets-validation, upgrade-checks; see ucReportSplit)
+function ucReportJson {
+    mkdir -p "$TEMPDIR/reports/json"
+    LC_ALL=C awk -v rep="$1" -v gen="$version" -v when="$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ucMasterOut"'
+        { r[NR] = $0 }
+        $1 == "X" && $2 != "step" { val[$2] = $3 }
+        $1 == "F" { cnt[$5]++ }
+        $1 == "N" { vcnt[$5]++ }
+        # Findings of a section or release (without the notes, listed on their own)
+        function findings(sec, pad,   i, x, n) { printf "["; n = 0
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "F" || x[3] != sec || x[8] ~ /^note-/) continue
+                printf "%s\n%s  {\"code\": %s, \"severity\": %s, \"file\": %s, \"context\": %s, \"text\": %s}", (n++ ? "," : ""), pad, jstr(x[8]), jstr(x[5]), jstr(x[9]), jstr(x[4]), jstr(x[7]) }
+            printf "%s]", (n ? "\n" pad : "") }
+        function strs(k, f,   i, x, n) { printf "["; n = 0; for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] == k && (k != "X" || x[2] == "step")) printf "%s%s", (n++ ? ", " : ""), jstr(x[f]) } printf "]" }
+        END {
+            printf "{\n  \"schema\": 1,\n  \"report\": %s,\n  \"generator\": %s,\n  \"generated\": %s,\n", jstr(rep), jstr(gen), jstr(when)
+            printf "  \"counts\": {\"error\": %d, \"warning\": %d, \"info\": %d, \"ok\": %d},\n", cnt["error"], cnt["warning"], cnt["info"], cnt["ok"]
+            if (rep == "assets-validation") {
+                printf "  \"deploy\": %s,\n  \"filesUsed\": %d,\n  \"namespace\": %s,\n  \"clusterRelease\": %s,\n  \"deployRelease\": %s,\n", jstr(val["deploy"]), val["filesUsed"], jstr(val["namespace"]), jstr(val["clusterRelease"]), jstr(val["deployRelease"])
+                printf "  \"sections\": ["; ns = 0
+                for (a = 1; a <= NR; a++) { split(r[a], y, "\t"); if (y[1] != "A") continue
+                    printf "%s\n    {\"key\": %s, \"title\": %s, \"findings\": ", (ns++ ? "," : ""), jstr(y[2]), jstr(y[3]); findings(y[3], "    "); printf "}" }
+                printf "%s]\n}\n", (ns ? "\n  " : ""); exit
+            }
+            printf "  \"notes\": {\"applies\": %d, \"check\": %d, \"notApplicable\": %d},\n", vcnt["applies"], vcnt["check"], vcnt["not-applicable"]
+            printf "  \"header\": {"; nh = 0; pk = ""
+            for (a = 1; a <= NR; a++) { split(r[a], y, "\t"); if (y[1] != "U") continue
+                if (y[4] == pk) printf ", %s", jstr(y[3]); else printf "%s\n    %s: [%s", (nh++ ? "]," : ""), jstr(y[4]), jstr(y[3]); pk = y[4] }
+            printf "%s},\n", (nh ? "]\n  " : "")
+            printf "  \"path\": {\"from\": %s, \"to\": %s, \"inProgress\": %s, \"steps\": ", jstr(val["from"]), jstr(val["to"]), (val["updateInProgress"] == 1 ? "true" : "false")
+            strs("X", 3); printf ", \"messages\": "; strs("P", 2); printf ", \"findings\": "; findings("Update path", "  "); printf "},\n  \"releases\": ["; ns = 0
+            for (a = 1; a <= NR; a++) { split(r[a], y, "\t"); if (y[1] != "S") continue
+                printf "%s\n    {\"version\": %s, \"updateStep\": %s, \"notes\": [", (ns++ ? "," : ""), jstr(y[2]), (y[3] == 1 ? "true" : "false"); nn = 0
+                for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "N" || x[2] != y[2]) continue
+                    printf "%s\n      {\"kind\": %s, \"title\": %s, \"verdict\": %s, \"reason\": %s, \"link\": %s}", (nn++ ? "," : ""), jstr(x[3]), jstr(x[4]), jstr(x[5]), jstr(x[6]), jstr(x[7]) }
+                printf "%s], \"findings\": ", (nn ? "\n    " : ""); findings("Release " y[2], "    "); printf "}" }
+            printf "%s]\n}\n", (ns ? "\n  " : "")
+        }' "$TEMPDIR/.get-k8s-info/records/$1.tsv" > "$TEMPDIR/reports/json/$1.json" 2>> "$logfile"
+    ucUtf8 "$TEMPDIR/reports/json/$1.json"
+}
+# Valid UTF-8 for the JSON files (invalid bytes from the collected data are dropped)
+function ucUtf8 {
+    if command -v iconv > /dev/null 2>&1; then iconv -f UTF-8 -t UTF-8 -c "$1" > "$1.u" 2>> "$logfile"; if [[ -s "$1.u" ]]; then cat "$1.u" > "$1"; fi; rm -f "$1.u"; fi
+}
+function masterReport {
+    local base="$TEMPDIR/reports/get-k8s-info-report" json="$TEMPDIR/reports/json/get-k8s-info-report.json" recs="$TEMPDIR/.get-k8s-info/master.tsv" f envs=() missing=""
+    echo "  - Generating the master report (reports/get-k8s-info-report.md and reports/json)" | tee -a "$logfile"
+    for f in "$TEMPDIR"/.get-k8s-info/environment/*.tsv; do [[ -s "$f" ]] && envs+=("$f"); done
+    # Viya namespaces collected without environment details
+    for f in "${viyans[@]}"; do
+        if [[ " ${namespaces[*]} " == *" $f "* && ! -s "$TEMPDIR/.get-k8s-info/environment/$f.tsv" && " $missing " != *" $f "* ]]; then missing="${missing:+$missing }$f"; fi
+    done
+    mkdir -p "$TEMPDIR/reports/json"
+    {
+        if [[ ${#envs[@]} -gt 0 ]]; then LC_ALL=C awk "$ucEnvAwk" "${envs[@]}"; fi
+        for f in assets-validation upgrade-checks; do if [[ -f "$TEMPDIR/.get-k8s-info/records/$f.tsv" ]]; then cat "$TEMPDIR/.get-k8s-info/records/$f.tsv"; fi; done
+    } > "$recs" 2>> "$logfile"
+    ucUtf8 "$recs"
+    ( cd "$TEMPDIR/reports" && for f in * json/*; do [[ -f "$f" && "${f##*/}" != get-k8s-info-report.* ]] && printf '%s\n' "$f"; done ) > "$recs.files"
+    # JSON
+    LC_ALL=C awk -v gen="$version" -v when="$(date -u +%Y-%m-%dT%H:%M:%SZ)" -v filesList="$recs.files" "$ucMasterOut"'
+        function closeItem() { if (itemOpen) printf "]}"; itemOpen = 0 }
+        function closeGrp() { closeItem(); if (grpOpen) printf "]}"; grpOpen = 0 }
+        function closeNs() { closeGrp(); if (nsOpen) printf "]}"; nsOpen = 0 }
+        { r[NR] = $0 }
+        $1 == "F" { cnt[$5]++ }
+        END {
+            printf "{\n  \"schema\": 1,\n  \"generator\": %s,\n  \"generated\": %s,\n", jstr(gen), jstr(when)
+            printf "  \"counts\": {\"error\": %d, \"warning\": %d, \"info\": %d, \"ok\": %d},\n", cnt["error"], cnt["warning"], cnt["info"], cnt["ok"]
+            printf "  \"findings\": ["; n = 0
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "F") continue
+                printf "%s\n    {\"report\": %s, \"section\": %s, \"context\": %s, \"severity\": %s, \"release\": %s, \"code\": %s, \"file\": %s, \"text\": %s}", (n++ ? "," : ""), jstr(x[2]), jstr(x[3]), jstr(x[4]), jstr(x[5]), jstr(x[6]), jstr(x[8]), jstr(x[9]), jstr(x[7]) }
+            printf "%s],\n", (n ? "\n  " : "")
+            # Environment details: namespaces, groups, fields ("value": its lines) and tables ("lines")
+            printf "  \"environments\": ["; nsc = 0
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "E") continue
+                if (!nsOpen || x[2] != pns) { closeNs(); printf "%s\n    {\"namespace\": %s, \"groups\": [", (nsc++ ? "," : ""), jstr(x[2]); nsOpen = 1; pns = x[2]; gc = 0 }
+                if (!grpOpen || x[3] != pg) { closeGrp(); printf "%s{\"title\": %s, \"fields\": [", (gc++ ? ", " : ""), jstr(x[3]); grpOpen = 1; pg = x[3]; fc = 0 }
+                key = (x[4] == "" ? "\002" : x[4])
+                if (itemOpen && key == itemKey) { printf ", %s", jstr(x[5]); continue }
+                closeItem(); printf "%s{\"key\": %s, \"label\": %s, \"%s\": [%s", (fc++ ? ", " : ""), jstr(x[6]), jstr(x[4]), (x[4] == "" ? "lines" : "value"), jstr(x[5]); itemOpen = 1; itemKey = key
+            }
+            closeNs(); printf "%s],\n", (nsc ? "\n  " : "")
+            # Upgrade checks
+            printf "  \"upgrade\": {\n    \"header\": ["; nh = 0; pl = ""
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "U") continue
+                if (x[2] == pl) { printf ", %s", jstr(x[3]); continue }
+                printf "%s{\"label\": %s, \"value\": [%s", (nh++ ? "]}, " : ""), jstr(x[2]), jstr(x[3]); pl = x[2] }
+            printf "%s],\n    \"summary\": [", (nh ? "]}" : ""); np = 0
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] == "P") printf "%s%s", (np++ ? ", " : ""), jstr(x[2]) }
+            printf "],\n    \"steps\": ["; ns = 0
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t")
+                if (x[1] == "S") { printf "%s\n      {\"version\": %s, \"update_step\": %s, \"label\": %s, \"notes\": [", (ns++ ? "]}," : ""), jstr(x[2]), (x[3] ? "true" : "false"), jstr(x[4]); nn2 = 0 }
+                if (x[1] == "N") printf "%s\n        {\"kind\": %s, \"title\": %s, \"verdict\": %s, \"reason\": %s, \"link\": %s}", (nn2++ ? "," : ""), jstr(x[3]), jstr(x[4]), jstr(x[5]), jstr(x[6]), jstr(x[7]) }
+            printf "%s]\n  },\n", (ns ? "]}\n    " : "")
+            # Other reports of the bundle (reports/)
+            printf "  \"reports\": ["; nr = 0
+            while ((getline l < filesList) > 0) printf "%s%s", (nr++ ? ", " : ""), jstr(l)
+            printf "]\n}\n"
+        }' "$recs" > "$json" 2>> "$logfile"
+    # Markdown
+    LC_ALL=C awk -v gen="$version" -v when="$(date '+%Y-%m-%d %H:%M:%S %Z')" -v filesList="$recs.files" -v missing="$missing" "$ucAwkTag$ucMasterOut"'
+        # Only plain Markdown (no HTML, the only links are the ones to the documentation): the file is also read as text and in terminal viewers
+        { r[NR] = $0 }
+        $1 == "F" { cnt[$5]++ }
+        # A finding as a list item (ind: indentation, lb: label), its lines as items below it. An object ("<kind>/<name>: ")
+        # or a setting of the SAS Configurator for Open Source has its value on a line of its own
+        function finding(x, ind, lb,   n, a, i, t, j, y) {
+            t = x[7]
+            if (x[8] ~ /^note-/) for (j = 1; j <= NR; j++) { split(r[j], y, "\t"); if (y[1] == "N" && y[2] == x[6] && index(t, y[4] ": ") == 1) { print ind "- " lb md(y[4]); reason(y[6], ind "  "); return } }
+            n = split(t, a, "\036"); if (n > 1) sub(/:$/, "", a[1]); print ind "- " lb md(a[1])
+            for (i = 2; i <= n; i++) {
+                if (match(a[i], /^([A-Z][A-Za-z]+\/[^ :]+( \([^)]*\))?|(global|default)[A-Za-z0-9_]*\.[A-Za-z0-9_.]+): */)) {
+                    t = substr(a[i], 1, RLENGTH); sub(/: *$/, "", t); print ind "  - " md(t); print ind "    - " md(substr(a[i], RLENGTH + 1))
+                } else print ind "  - " md(a[i]) } }
+        function reason(t, ind,   n, a, i) { n = split(t, a, "\034"); for (i = 1; i <= n; i++) print ind "- " md(upfirst(a[i])) }
+        function label(sv) { return (sv == "ok" || sv == "info" ? "" : "**" toupper(sv) "** ") }
+        # The releases of the upgrade checks have the layout of upgrade-checks.txt. Lines of a paragraph (from the item s of
+        # the list a), each one on its own line (two spaces at the end)
+        function para(a, s, n, ind,   i, t) { for (i = s; i <= n; i++) { t = a[i]; sub(/^ +/, "", t); gsub(/  +/, " ", t); print ind md(t) (i < n ? "  " : "") } }
+        # A finding with its details: a paragraph below it, or a list of settings with their values (indented lines)
+        function finding2(x,   n, a, i, j, lb) {
+            lb = (x[5] == "ok" ? "" : (x[5] == "info" ? "INFO: " : "**" toupper(x[5]) "**: ")); n = split(x[10], a, "\036")
+            if (n < 2) { print "- " lb md(x[7]); return }
+            print "- " lb md(a[1]); print ""
+            if (x[10] !~ /\036 /) { para(a, 2, n, "  "); print ""; return }
+            for (i = 2; i <= n; i = j) { for (j = i + 1; j <= n && a[j] ~ /^ /; j++) continue
+                print "  - " md(a[i]) (j > i + 1 ? "  " : ""); para(a, i + 1, j - 1, "    ") }
+            print "" }
+        # Findings of a release of the upgrade checks that are not about a note, the OK ones first
+        function other(v,   j, y, hdr, p) { if (v == "") return
+            for (p = 1; p <= 2; p++) for (j = 1; j <= NR; j++) { split(r[j], y, "\t"); if (y[1] == "F" && y[2] == "upgrade-checks" && y[6] == v && y[8] !~ /^note-/ && (y[5] == "ok") == (p == 1)) {
+                if (!hdr++) { print ""; print "**Other findings:**"; print "" } finding2(y) } } }
+        END {
+            print "# get-k8s-info report"; print ""
+            print "Generated by " md(gen) " on " md(when) ". This report brings together the reports of this bundle."
+            print ""; print "## Summary"; print ""
+            print "Errors: " cnt["error"] + 0 ", Warnings: " cnt["warning"] + 0 ", Information: " cnt["info"] + 0 ", OK: " cnt["ok"] + 0
+            # By report and section, then by context
+            for (s = 1; s <= 2; s++) { sv = (s == 1 ? "error" : "warning"); if (!cnt[sv]) continue
+                print ""; print "### " (s == 1 ? "Errors" : "Warnings"); ps = ""
+                for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "F" || x[5] != sv) continue
+                    if (x[2] "\t" x[3] != ps) { ps = x[2] "\t" x[3]; print ""; print "**" md(x[2]) ", " md(x[3]) "**"; print ""; pc = "" }
+                    if (x[4] != pc) { if (x[4] != "") print "- " md(x[4]); pc = x[4] }
+                    finding(x, (x[4] != "" ? "  " : ""), "") } }
+            # Environment details
+            print ""; print "## Environment details"; pns = ""
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "E") continue
+                if (x[2] != pns) { if (intab) { print "```"; intab = 0 } print ""; print "### Namespace " md(x[2]); pns = x[2]; pg = "" }
+                if (x[3] != pg) { if (intab) { print "```"; intab = 0 } print ""; print "**" md(x[3]) "**"; print ""; print "| | |"; print "|---|---|"; pg = x[3]; pl = "" }
+                if (x[4] == "") { if (!intab) { print ""; print "```"; intab = 1 } gsub(/`/, "\047", x[5]); print x[5]; continue }
+                if (intab) { print "```"; intab = 0; print ""; print "| | |"; print "|---|---|" }
+                print "| " (x[4] == pl ? "" : md(x[4])) " | " md(x[5]) " |"; pl = x[4]
+            }
+            if (intab) print "```"
+            if (missing != "") { print ""; print "The environment details of these Viya namespaces were not collected: " md(missing) "." }
+            else if (pns == "") { print ""; print "No Viya namespace collected." }
+            # Assets validation
+            print ""; print "## Assets validation"; ps = ""
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "F" || x[2] != "assets-validation") continue
+                if (x[3] != ps) { print ""; print "### " md(x[3]); print ""; ps = x[3]; pc = "" }
+                if (x[4] != pc) { if (x[4] != "") print "- " md(x[4]); pc = x[4] }
+                finding(x, (x[4] != "" ? "  " : ""), label(x[5])) }
+            # Upgrade checks
+            print ""; print "## Upgrade checks"; print ""
+            pl = ""; for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "U") continue
+                if (pl == "") { print "| | |"; print "|---|---|" } print "| " (x[2] == pl ? "" : md(x[2])) " | " (x[4] == "rulesUpTo" ? "up to " : "") md(x[3]) " |"; pl = x[2] }
+            hdr = 0; for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] != "P") continue
+                if (!hdr++) { print ""; print "### Upgrade path" } print ""
+                # The releases of a path on a line of their own
+                j = index(x[2], ": "); if (j && index(x[2], " -> ")) { print md(substr(x[2], 1, j)); print ""; print "- " md(substr(x[2], j + 2)) } else print md(x[2]) }
+            hdr = 0
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t"); if (x[1] == "F" && x[2] == "upgrade-checks" && x[6] == "") { if (!hdr++) print ""; finding(x, "", label(x[5])) } }
+            for (i = 1; i <= NR; i++) { split(r[i], x, "\t")
+                if (x[1] == "S") { other(cv); print ""; print "### Release " md(x[2]) " (" md(x[4]) ")"; cv = x[2]; pk = "" }
+                if (x[1] == "N") {
+                    if (x[5] != pk) { print ""; print "**" (x[5] == "applies" ? "Applies to this deployment" : (x[5] == "check" ? "Check manually" : "Doesn\047t apply")) ":**"; print ""; pk = x[5]; pd = "" }
+                    if (x[3] != pd) { print "- [" x[3] "]"; print ""; pd = x[3] }
+                    t = md(x[4]); if (x[7] ~ /^https:\/\/[A-Za-z0-9.\/_~%-]+$/) t = "[" t "](" x[7] ")"; print "  - " t; print ""; n = split(x[6], a, "\034"); for (j = 1; j <= n; j++) a[j] = upfirst(a[j]); para(a, 1, n, "    "); print "" }
+            }
+            other(cv)
+            # Other reports
+            print ""; print "## Other reports"; print ""
+            while ((getline l < filesList) > 0) print "- " md(l)
+        }' "$recs" 2>> "$logfile" | cat -s > "$base.md"
+    rm -f "$recs" "$recs.files"
+}
 # --- Support level, updates and reconcile of the release deployed ------------------------------------------------------
 # Fields of a SASDeployment (the SAS Deployment Operator copies the support level and the latest releases from SAS):
 #   R <cadence name> <version> <release> <support end> <support level>
 #   V|C <version> <release> <matches the deployed release>   (latest release of the version, of the cadence)
 #   K <type> <status> <reason> <time> <message>   (conditions; a message on several lines continues on untagged lines)
 ucCrStatusPath='R{"\t"}{.status.cadenceName}{"\t"}{.status.cadenceVersion}{"\t"}{.status.cadenceRelease}{"\t"}{.status.supportEnd}{"\t"}{.status.supportLevel}{"\n"}V{"\t"}{.status.latest.releaseForVersion.cadenceVersion}{"\t"}{.status.latest.releaseForVersion.cadenceRelease}{"\t"}{.status.latest.releaseForVersion.matchesDeployedRelease}{"\n"}C{"\t"}{.status.latest.releaseForCadence.cadenceVersion}{"\t"}{.status.latest.releaseForCadence.cadenceRelease}{"\t"}{.status.latest.releaseForCadence.matchesDeployedRelease}{"\n"}{range .status.conditions[*]}K{"\t"}{.type}{"\t"}{.status}{"\t"}{.reason}{"\t"}{.lastTransitionTime}{"\t"}{.message}{"\n"}{end}'
-# Status of the first SASDeployment of a namespace ($1), as above (nothing without a SASDeployment).
+# Status of the first SASDeployment of a namespace ($1), as above. Nothing without a SASDeployment, and the line "E" when
+# it can't be read (the error goes to the log).
 # ucToday (YYYY-MM-DD), when set, replaces the current date in the support checks (tests).
 function ucSasDeploymentStatus {
-    $KUBECTLCMD -n "$1" get sasdeployment -o jsonpath="{range .items[0:1]}$ucCrStatusPath{end}" 2> /dev/null
+    local names
+    # The names first: an empty list isn't an error. The messages are for a cluster without the SASDeployment CRD
+    if names=$($KUBECTLCMD -n "$1" get sasdeployment -o name 2>&1); then
+        if [[ "$names" != *sasdeployment* ]]; then return; fi
+        if $KUBECTLCMD -n "$1" get sasdeployment -o jsonpath="{range .items[0:1]}$ucCrStatusPath{end}" 2>> "$logfile"; then return; fi
+    elif [[ "$names" == *"doesn't have a resource type"* || "$names" == *'could not find the requested resource'* ]]; then return
+    else echo "WARNING: The SASDeployment of namespace $1 can't be read: $names" >> "$logfile"; fi
+    echo E
 }
 # Support, Updates and Reconcile lines ("<label><TAB><text>", the label is empty on continuation lines).
 # $1: release id (S:YYYY.MM, L:YYYY.MM), $2: today (YYYY-MM-DD), $3: Kubernetes minor versions of the cluster
@@ -3135,17 +3643,23 @@ function ucSasDeploymentStatus {
 # Without a SASDeployment, the end of Standard Support is estimated: Stable releases are supported until the fourth
 # next release (third Thursday of the version month + 4), LTS releases for 24 months from their release (version
 # month + 2), on the third Thursday.
+# Updates: from the SASDeployment status. New versions also from the release rules (of the same cadence), when the status
+# has none. Patches are only in the status.
 function ucSupportStatus {
-    local k8s ocp
+    local k8s ocp known
+    known=$(ucRules | LC_ALL=C awk -F '\t' -v c="${1%%:*}:" "$ucAwkRel"'$1 == "rel" && index($2, c) == 1 && vnum(substr($2, 3)) > max { max = vnum(substr($2, 3)); v = substr($2, 3) } END { print v }')
     k8s=$(ucRules | LC_ALL=C awk -F '\t' -v id="$1" '$1 == "k8s" && $2 == id { print $3; exit }')
     ocp=$(ucRules | LC_ALL=C awk -F '\t' -v id="$1" '$1 == "ocp" && $2 == id { print $3; exit }')
-    LC_ALL=C awk -F '\t' -v id="$1" -v today="$2" -v minors="$3" -v k8s="$k8s" -v ov="$4" -v ocp="$ocp" "$ucAwkRel"'
+    LC_ALL=C awk -F '\t' -v id="$1" -v today="$2" -v minors="$3" -v k8s="$k8s" -v ov="$4" -v ocp="$ocp" -v known="$known" "$ucAwkRel"'
         # Days since 1970-01-01, day of the week (0: Sunday), third Thursday of a month
         function days(y, m, d) { if (m <= 2) { y--; m += 12 } return 365 * y + int(y / 4) - int(y / 100) + int(y / 400) + int((153 * (m - 3) + 2) / 5) + d - 719469 }
         function thirdThu(y, m,   w) { w = (days(y, m, 1) + 4) % 7; return sprintf("%04d-%02d-%02d", y, m, 1 + (4 - w + 7) % 7 + 14) }
         function plus(v, k,   a, y, m) { split(v, a, "."); y = a[1]; m = a[2] + k; y += int((m - 1) / 12); m = (m - 1) % 12 + 1; return thirdThu(y, m) }
         function dnum(s) { return days(substr(s, 1, 4) + 0, substr(s, 6, 2) + 0, substr(s, 9, 2) + 0) }
-        $1 == "R" { cr = 1; end = substr($5, 1, 10); level = $6; next }
+        # Release a is newer than b: <date>.<number>
+        function newer(a, b,   x, y) { split(a, x, "."); split(b, y, "."); return x[1] + 0 > y[1] + 0 || (x[1] == y[1] && x[2] + 0 > y[2] + 0) }
+        $1 == "E" { unread = 1; next }
+        $1 == "R" { cr = 1; dr = $4; end = substr($5, 1, 10); level = $6; next }
         $1 == "V" { vv = $2; vr = $3; vm = $4; next }
         $1 == "C" { cv = $2; cr2 = $3; cm = $4; next }
         $1 == "K" { nk++; kt[nk] = $2; ks[nk] = $3; kr[nk] = $4; kd[nk] = $5; km[nk] = $6; for (i = 7; i <= NF; i++) km[nk] = km[nk] " " $i; next }
@@ -3173,13 +3687,17 @@ function ucSupportStatus {
                 for (i = 1; i <= n; i++) if (!(mv[i] in ok) && index(" " bad " ", " " mv[i] " ") == 0) bad = bad (bad == "" ? "" : " ") mv[i]
                 if (bad != "") print "\tStandard Support requires a supported Kubernetes version: " k8s " (the cluster runs " minors ")"
             }
-            # Updates (SASDeployment only)
-            if (cr) {
-                u = ""
-                if (cv != "" && vnum(cv) > vnum(ver)) u = "version update available: " relname(substr(id, 1, 2) cv) (cr2 != "" ? " (release " cr2 ")" : "")
-                if (vr != "" && vm == "false") u = u (u != "" ? "; " : "") "patch update available: release " vr " of " (vv != "" ? vv : ver)
-                if (u == "" && (vr != "" || cr2 != "")) u = "up to date (SASDeployment status)"
-                if (u != "") print "Updates\t" u
+            # Updates
+            if (ver != "") {
+                c = substr(id, 1, 2); u = ""; pu = ""
+                if (cv != "" && vnum(cv) > vnum(ver)) u = "version update available: " relname(c cv) (cr2 != "" ? " (release " cr2 ")" : "")
+                else if (known != "" && vnum(known) > vnum(ver)) u = "version update available: " relname(c known) " (get-k8s-info release rules" (cv != "" ? "; the SASDeployment status doesn\047t have it yet" : "") ")"
+                else if (cv == "" && known == ver) u = "latest version known: " relname(c known) " (get-k8s-info release rules)"
+                else if (cv == "" && known != "") u = "version updates: not checked, the get-k8s-info release rules go up to " relname(c known)
+                if (vr == "") pu = "patch updates: not checked, " (unread ? "the SASDeployment can\047t be read (see the log)" : (cr ? "the SASDeployment status has no update data" : "they are read from the SASDeployment status"))
+                else if (vr ~ /^[0-9]+(\.[0-9]+)?$/ && dr ~ /^[0-9]+(\.[0-9]+)?$/ ? newer(vr, dr) : vm == "false") pu = "patch update available: release " vr " of " relname(c (vv != "" ? vv : ver))
+                if (u != "" && pu != "") u = u "\n\t" pu; else u = u pu
+                print "Updates\t" (u != "" ? u : "up to date (SASDeployment status)")
             }
             # Reconcile: the conditions of the SASDeployment
             for (i = 1; i <= nk; i++) {
@@ -3261,6 +3779,7 @@ rel	S:2026.09	58
 rel	L:2026.09	59
 rel	S:2026.10	60
 rel	S:2026.11	61
+rel	S:2026.12	62
 k8s	L:2022.09	1.21 1.22 1.23 1.24
 k8s	S:2023.03	1.23 1.24 1.25
 k8s	L:2023.03	1.23 1.24 1.25
@@ -3298,7 +3817,7 @@ k8s	S:2025.06	1.30 1.31 1.32
 k8s	S:2025.07	1.30 1.31 1.32
 k8s	S:2025.08	1.30 1.31 1.32
 k8s	S:2025.09	1.31 1.32 1.33
-k8s	L:2025.09	1.31 1.32 1.33
+k8s	L:2025.09	1.31 1.32 1.33 1.34
 k8s	S:2025.10	1.31 1.32 1.33
 k8s	S:2025.11	1.31 1.32 1.33
 k8s	S:2025.12	1.31 1.32 1.33
@@ -3315,6 +3834,7 @@ k8s	S:2026.09	1.34 1.35 1.36
 k8s	L:2026.09	1.34 1.35 1.36
 k8s	S:2026.10	1.34 1.35 1.36
 k8s	S:2026.11	1.34 1.35 1.36
+k8s	S:2026.12	1.34 1.35 1.36
 ocp	L:2022.09	4.8 4.9 4.10 4.11
 ocp	S:2022.10	4.9 4.10 4.11
 ocp	S:2022.11	4.9 4.10 4.11
@@ -3363,9 +3883,10 @@ ocp	S:2026.05	4.20 4.21 4.22
 ocp	S:2026.06	4.20 4.21 4.22
 ocp	S:2026.07	4.20 4.21 4.22
 ocp	S:2026.08	4.20 4.21 4.22
-ocp	L:2026.09	4.21 4.22
-ocp	S:2026.10	4.21 4.22
-ocp	S:2026.11	4.21 4.22
+ocp	L:2026.09	4.21 4.22 5.0
+ocp	S:2026.10	4.21 4.22 5.0
+ocp	S:2026.11	4.21 4.22 5.0
+ocp	S:2026.12	4.21 4.22 5.0
 kust	S:2022.09	3.7.0
 kust	L:2022.09	3.7.0
 kust	S:2022.10	3.7.0
@@ -3426,192 +3947,326 @@ kust	S:2026.09	5.8.1 5.8.3
 kust	L:2026.09	5.8.1 5.8.3
 kust	S:2026.10	5.8.1 5.8.3
 kust	S:2026.11	5.8.3
-refgone	2022.09	sas-bases/overlays/network/ingress
-refgone	2022.09	sas-bases/overlays/sas-text-parsing
-refgone	2022.09	sas-bases/overlays/sas-text-sentiment
-refgone	2022.09	sas-bases/overlays/sas-text-topics
-refgone	2023.03	sas-bases/overlays/crunchydata
-refgone	2023.03	sas-bases/overlays/crunchydata_pgadmin
-refgone	2023.03	sas-bases/overlays/internal-postgres
-refgone	2023.03	sas-bases/overlays/internal-postgres/cdspostgres
-refgone	2023.03	sas-bases/overlays/internal-postgres/crunchydata
-refgone	2023.03	sas-bases/overlays/internal-postgres/platform-postgres
-refgone	2023.03	sas-bases/overlays/internal-postgres/postgres-cluster-update
-refgone	2023.03	sas-bases/overlays/internal-postgres/v1-crd
-refgone	2023.03	sas-bases/overlays/internal-postgres/v1beta1-crd
-refgone	2023.03	sas-bases/overlays/internal-postgres/with-crunchydata-v1beta1-crd
-refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-backup-agent
-refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-consul-agent
-refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-server-common
-refgone	2023.05	sas-bases/components/sas-cas-server/sas-cas-server-shared
-refgone	2024.11	sas-bases/overlays/multi-tenant/sas-programming-environment
-refgone	2025.10	sas-bases/overlays/oracle
-refgone	2025.12	sas-bases/overlays/oracle/external-oracle
-refgone	2025.12	sas-bases/overlays/sas-workload-orchestrator
-refgone	2026.08	sas-bases/components/crunchydata/internal-platform-airflow
-exgone	2022.09	sas-bases/examples/disable-seeding/transformers.yaml	
-exgone	2022.09	sas-bases/examples/redis/redis-modify-memory.yaml	examples/redis/operator/redis-disable-persistence.yaml examples/redis/operator/redis-modify-cluster-replicas.yaml examples/redis/operator/redis-modify-server-config.yaml (+2 more)
-exgone	2022.09	sas-bases/examples/sas-connect-spawner/enable-spawned-servers/enable-spawned-servers.yaml	
-exgone	2022.09	sas-bases/examples/sas-esp-operator/ESPConfig/espconfig-env-variables.yaml	examples/sas-esp-operator/espconfig/espconfig-env-variables.yaml examples/sas-esp-operator/espconfig/espconfig-properties.yaml
-exgone	2022.09	sas-bases/examples/sas-esp-operator/ESPConfig/espconfig-properties.yaml	examples/sas-esp-operator/espconfig/espconfig-env-variables.yaml examples/sas-esp-operator/espconfig/espconfig-properties.yaml
-exgone	2023.03	sas-bases/examples/configure-postgres/internal/pgo-client/resources.yaml	
-exgone	2023.03	sas-bases/examples/crunchydata/crunchydata-metrics/disable-collect.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
-exgone	2023.03	sas-bases/examples/crunchydata/crunchydata-metrics/disable-pgbadger.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
-exgone	2023.03	sas-bases/examples/crunchydata/openshift/pgo-backrest-scc.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
-exgone	2023.03	sas-bases/examples/crunchydata/openshift/pgo-scc.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
-exgone	2023.03	sas-bases/examples/postgres/configure/cloud-sql-proxy.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/configure/external-cdspostgres.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/configure/external-postgres.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspatroni-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspatroni-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspghba-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspghba-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspostgres-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-cdspostgres-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-patroni-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-patroni-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-pghba-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-pghba-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-postgres-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/custom-config/sas-postgres-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/pod-resource-limits-settings/postgres-pods-resource-limits-settings-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/replicas/postgres-replicas-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/storage/postgres-storage-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/postgres/upgrade/pgtask-rmdata.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
-exgone	2023.03	sas-bases/examples/sas-many-task-computing/casuser/casuser.yaml	
-exgone	2023.03	sas-bases/examples/sas-many-task-computing/storage.yaml	
-exgone	2023.03	sas-bases/examples/sas-risk-alm/storage.yaml	
-exgone	2023.03	sas-bases/examples/sas-risk-etl/oobseeding/oobseeding.yaml	
-exgone	2023.03	sas-bases/examples/sas-tenant-job/tenant-offboard-job-generate-name-transformer.yaml	examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml
-exgone	2023.03	sas-bases/examples/sas-tenant-job/tenant-onboard-job-generate-name-transformer.yaml	examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml
-exgone	2023.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/prepJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml (+4 more)
-exgone	2023.09	sas-bases/examples/sas-model-repository/python/python-transformer.yaml	examples/sas-model-repository/restore/restore-transformer.yaml
-exgone	2023.09	sas-bases/examples/sas-risk-cirrus-core/resources/core_transform.yaml	
-exgone	2023.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/setuserns.yaml	
-exgone	2023.12	sas-bases/examples/backup/configure/sas-scan-job-modify-resources-transformer.yaml	
-exgone	2023.12	sas-bases/examples/backup/sas-scan-job-template.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkit-client-certs.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkit-daemon-certs.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkitd.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/podtemplate.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/sa.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/setuserns.yaml	
-exgone	2023.12	sas-bases/examples/sas-model-publish/buildkit/storage.yaml	
-exgone	2024.01	sas-bases/examples/data-agent-server-tenant/single-tenant-cronjob-rbac-transformer.yaml	examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml
-exgone	2024.01	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-colocated-rbac-transformer.yaml	examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml
-exgone	2024.02	sas-bases/examples/azure/blob/configmaps.yaml	
-exgone	2024.02	sas-bases/examples/azure/blob/secrets.yaml	
-exgone	2024.02	sas-bases/examples/azure/blob/transformers.yaml	
-exgone	2024.03	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources-mt.yaml	
-exgone	2024.04	sas-bases/examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml	
-exgone	2024.04	sas-bases/examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml	
-exgone	2024.07	sas-bases/examples/backup/configure/sas-backup-copy-job-modify-resources-transformer.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
-exgone	2024.07	sas-bases/examples/backup/sas-backup-copy-job.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
-exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-disable-patch-transformer.yaml	
-exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-disable.yaml	
-exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-enable.yaml	
-exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-disable.yaml	
-exgone	2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-enable.yaml	
-exgone	2024.09	sas-bases/examples/security/container-security/update-fsgroup.yaml	examples/security/container-security/configmap-inputs.yaml
-exgone	2024.11	sas-bases/examples/multi-tenant/sas-programming-environment/podtemplates-add-volume-subpath.yaml	
-exgone	2024.11	sas-bases/examples/multi-tenant/sasdefault.yaml	
-exgone	2024.11	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources.yaml	examples/sas-event-stream-processing-studio-app/storage/esp-storage-size-transformer.yaml
-exgone	2024.11	sas-bases/examples/sas-tenant-job/kustomization-offboard.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/kustomization-onboard.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-job-service-account-role.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-offboard-job-tls-transformer.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-offboard-job.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-onboard-job-tls-transformer.yaml	
-exgone	2024.11	sas-bases/examples/sas-tenant-job/tenant-onboard-job.yaml	
-exgone	2024.12	sas-bases/examples/redis/operator/redis-disable-persistence.yaml	
-exgone	2024.12	sas-bases/examples/redis/operator/redis-modify-cluster-replicas.yaml	
-exgone	2024.12	sas-bases/examples/redis/operator/redis-modify-server-config.yaml	
-exgone	2024.12	sas-bases/examples/redis/operator/redis-modify-storage.yaml	
-exgone	2025.02	sas-bases/examples/sas-risk-cirrus-alm/resources/alm_transform.yaml	examples/sas-risk-cirrus-alm/configuration.env
-exgone	2025.02	sas-bases/examples/sas-risk-cirrus-mrm/resources/mrm_transform.yaml	examples/sas-risk-cirrus-mrm/configuration.env
-exgone	2025.02	sas-bases/examples/sas-risk-cirrus-rcc/resources/core_transform.yaml	examples/sas-risk-cirrus-rcc/configuration.env
-exgone	2025.02	sas-bases/examples/sas-risk-cirrus-rfm/resources/rfm_transform.yaml	examples/sas-risk-cirrus-rfm/configuration.env
-exgone	2025.02	sas-bases/examples/sas-risk-cirrus-rm/resources/rm_transform.yaml	examples/sas-risk-cirrus-rm/configuration.env
-exgone	2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml	
-exgone	2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml	
-exgone	2025.03	sas-bases/examples/crunchydata/pgo4upgrade/pgtask-rmdata.yaml	
-exgone	2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-sa.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
-exgone	2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-storage.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
-exgone	2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/updateJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
-exgone	2025.06	sas-bases/examples/backup/sas-adhoc-backup-job-template.yaml	
-exgone	2025.06	sas-bases/examples/backup/sas-scheduled-backup-job-template.yaml	
-exgone	2025.08	sas-bases/examples/data-quality/storageclass/storage-class-transformer.yaml	examples/data-quality/storagesize/configuration.env
-exgone	2025.08	sas-bases/examples/kerberos/http/configmaps.yaml	examples/kerberos/http/configuration.env
-exgone	2025.08	sas-bases/examples/kerberos/http/secrets.yaml	examples/kerberos/http/configuration.env
-exgone	2025.09	sas-bases/examples/sas-cirrus-watchlist-screening/resources/generators.yaml	
-exgone	2025.09	sas-bases/examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml	
-exgone	2025.09	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml	
-exgone	2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/sa.yaml	
-exgone	2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/storage.yaml	
-exgone	2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/updateJobtemplate.yaml	
-exgone	2025.09	sas-bases/examples/sas-model-publish/git/storage.yaml	examples/sas-model-publish/git/configuration.env
-exgone	2025.09	sas-bases/examples/sas-model-publish/kaniko/podtemplate.yaml	examples/sas-model-publish/git/configuration.env
-exgone	2025.09	sas-bases/examples/sas-model-publish/kaniko/sa.yaml	examples/sas-model-publish/git/configuration.env
-exgone	2025.09	sas-bases/examples/sas-model-publish/kaniko/storage.yaml	examples/sas-model-publish/git/configuration.env
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml	
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml	
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml	
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-job-template.yaml	
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/sa.yaml	
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/storage.yaml	
-exgone	2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml	
-exgone	2025.10	sas-bases/examples/sas-risk-cirrus-krm/resources/krm_transform.yaml	examples/sas-risk-cirrus-krm/resources/configuration.env
-exgone	2025.12	sas-bases/examples/configure-elasticsearch/internal/topology/single-node-topology.yaml	examples/configure-elasticsearch/internal/topology/update-heapsize-single-nodeset.yaml
-exgone	2025.12	sas-bases/examples/sas-detection/container-configuration-secure.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/container-configuration.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/detection-engine-deployment.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/ingress-setup-insecure.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/ingress-setup-passthrough-tls.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/ingress-setup-secure.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/openshift-route-passthrough-mtls.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/openshift-route.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-detection/roles-and-rolebinding.yaml	examples/sas-detection/configuration.env
-exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-daemonset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
-exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-host-user-defined-resources-script-storage.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
-exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
-exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
-exgone	2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-statefulset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-backup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-common-backup-data-storage-class-transformer.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-common-backup-data-storage-size-transformer.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-all-sources-change-default-schedule.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-incr-job-change-default-schedule.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-job-change-default-backup-transformer.yaml	examples/backup/sas-backup-config.env
-exgone	2026.02	sas-bases/examples/migration/configure/sas-migration-job-modify-resources-transformer.yaml	
-exgone	2026.02	sas-bases/examples/restore/configure/sas-restore-job-modify-resources-transformer.yaml	examples/restore/sas-restore-config.env
-exgone	2026.02	sas-bases/examples/sas-rfc-solution-workloads/install/tls-certificates.yaml	examples/sas-rfc-solution-workloads/install/envoy.yaml examples/sas-rfc-solution-workloads/install/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/fullstack-mtls-cert-manager-config.yaml
-exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/alert-gen-bdsl.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
-exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-admin-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
-exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-async-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
-exgone	2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-rt-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/deployment.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/envoy.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/frontdoor-mtls-cert-manager-config.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/fullstack-mtls-cert-manager-config.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/image-pull-secrets.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/messaging-secret-patch.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/namespace.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/rbac.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime-secrets.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/settings.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)
-exgone	2026.06	sas-bases/examples/gateway-configuration/httproute-target-gateway-listener-input-configmap-generator.yaml	examples/gateway-configuration/httproute-configuration-inputs.yaml examples/gateway-configuration/listenerset.yaml
-exgone	2026.06	sas-bases/examples/sas-rfc-solution-workloads/install/main/namespace.yaml	
-exgone	2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
-exgone	2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-payments-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
-exgone	2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
-exgone	2026.09	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml
-exgone	2026.09	sas-bases/examples/sas-watch-config/sample/rws-security/rws-add-custom-ca-base.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml
-exgone	2026.11	sas-bases/examples/cas/configure/cas-enable-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
-exgone	2026.11	sas-bases/examples/cas/configure/cas-enable-default-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+kust	S:2026.12	5.8.3
+refgone	L:2022.09	sas-bases/overlays/network/ingress
+refgone	L:2022.09	sas-bases/overlays/sas-text-parsing
+refgone	L:2022.09	sas-bases/overlays/sas-text-sentiment
+refgone	L:2022.09	sas-bases/overlays/sas-text-topics
+refgone	L:2023.03	sas-bases/overlays/crunchydata
+refgone	L:2023.03	sas-bases/overlays/crunchydata_pgadmin
+refgone	L:2023.03	sas-bases/overlays/internal-postgres
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/cdspostgres
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/crunchydata
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/platform-postgres
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/postgres-cluster-update
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/v1-crd
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/v1beta1-crd
+refgone	L:2023.03	sas-bases/overlays/internal-postgres/with-crunchydata-v1beta1-crd
+refgone	L:2023.10	sas-bases/components/sas-cas-server/sas-cas-backup-agent
+refgone	L:2023.10	sas-bases/components/sas-cas-server/sas-cas-consul-agent
+refgone	L:2023.10	sas-bases/components/sas-cas-server/sas-cas-server-common
+refgone	L:2023.10	sas-bases/components/sas-cas-server/sas-cas-server-shared
+refgone	S:2024.11	sas-bases/overlays/multi-tenant/sas-programming-environment
+refgone	L:2025.03	sas-bases/overlays/multi-tenant/sas-programming-environment
+refgone	S:2025.10	sas-bases/overlays/oracle
+refgone	S:2025.12	sas-bases/overlays/oracle/external-oracle
+refgone	S:2025.12	sas-bases/overlays/sas-workload-orchestrator
+refgone	L:2026.03	sas-bases/overlays/oracle
+refgone	L:2026.03	sas-bases/overlays/sas-workload-orchestrator
+refgone	S:2026.08	sas-bases/components/crunchydata/internal-platform-airflow
+refgone	L:2026.09	sas-bases/components/crunchydata/internal-platform-airflow
+refgone	S:2026.12	sas-bases/components/crunchydata/internal-platform-postgres-systemdb
+refgone	S:2026.12	sas-bases/overlays/postgres/external-postgres-systemdb
+refgone	S:2026.12	sas-bases/overlays/postgres/platform-postgres-systemdb
+exgone	L:2022.09	sas-bases/examples/disable-seeding/transformers.yaml	
+exgone	L:2022.09	sas-bases/examples/redis/redis-modify-memory.yaml	examples/redis/operator/redis-disable-persistence.yaml examples/redis/operator/redis-modify-cluster-replicas.yaml examples/redis/operator/redis-modify-server-config.yaml (+2 more)	redis
+exgone	L:2022.09	sas-bases/examples/sas-connect-spawner/enable-spawned-servers/enable-spawned-servers.yaml	
+exgone	L:2022.09	sas-bases/examples/sas-esp-operator/ESPConfig/espconfig-env-variables.yaml	examples/sas-esp-operator/espconfig/espconfig-env-variables.yaml examples/sas-esp-operator/espconfig/espconfig-properties.yaml	ESPConfig
+exgone	L:2022.09	sas-bases/examples/sas-esp-operator/ESPConfig/espconfig-properties.yaml	examples/sas-esp-operator/espconfig/espconfig-env-variables.yaml examples/sas-esp-operator/espconfig/espconfig-properties.yaml	ESPConfig
+exgone	L:2023.03	sas-bases/examples/configure-postgres/internal/pgo-client/resources.yaml	
+exgone	L:2023.03	sas-bases/examples/crunchydata/crunchydata-metrics/disable-collect.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	L:2023.03	sas-bases/examples/crunchydata/crunchydata-metrics/disable-pgbadger.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	L:2023.03	sas-bases/examples/crunchydata/openshift/pgo-backrest-scc.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	L:2023.03	sas-bases/examples/crunchydata/openshift/pgo-scc.yaml	examples/crunchydata/backups/crunchy-pgbackrest-backup-config-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml (+8 more)
+exgone	L:2023.03	sas-bases/examples/postgres/configure/cloud-sql-proxy.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env	configure
+exgone	L:2023.03	sas-bases/examples/postgres/configure/external-cdspostgres.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/configure/external-postgres.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-cdspatroni-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-cdspatroni-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-cdspghba-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-cdspghba-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-cdspostgres-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-cdspostgres-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-patroni-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-patroni-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-pghba-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-pghba-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-postgres-custom-config-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/custom-config/sas-postgres-custom-config.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/pod-resource-limits-settings/postgres-pods-resource-limits-settings-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/replicas/postgres-replicas-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/storage/postgres-storage-transformer.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/postgres/upgrade/pgtask-rmdata.yaml	examples/postgres/cloud-sql-proxy.yaml examples/postgres/dataserver-transformer.yaml examples/postgres/postgres-user.env
+exgone	L:2023.03	sas-bases/examples/sas-many-task-computing/casuser/casuser.yaml	
+exgone	L:2023.03	sas-bases/examples/sas-many-task-computing/storage.yaml	
+exgone	L:2023.03	sas-bases/examples/sas-risk-alm/storage.yaml	
+exgone	L:2023.03	sas-bases/examples/sas-risk-etl/oobseeding/oobseeding.yaml	
+exgone	L:2023.03	sas-bases/examples/sas-tenant-job/tenant-offboard-job-generate-name-transformer.yaml	examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml
+exgone	L:2023.03	sas-bases/examples/sas-tenant-job/tenant-onboard-job-generate-name-transformer.yaml	examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml
+exgone	S:2023.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/prepJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml (+4 more)
+exgone	S:2023.09	sas-bases/examples/sas-model-repository/python/python-transformer.yaml	examples/sas-model-repository/restore/restore-transformer.yaml
+exgone	S:2023.09	sas-bases/examples/sas-risk-cirrus-core/resources/core_transform.yaml	
+exgone	S:2023.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/setuserns.yaml	
+exgone	L:2023.10	sas-bases/examples/sas-decisions-runtime-builder/kaniko/prepJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml (+6 more)
+exgone	L:2023.10	sas-bases/examples/sas-model-repository/python/python-transformer.yaml	examples/sas-model-repository/restore/restore-transformer.yaml
+exgone	L:2023.10	sas-bases/examples/sas-risk-cirrus-core/resources/core_transform.yaml	
+exgone	S:2023.12	sas-bases/examples/backup/configure/sas-scan-job-modify-resources-transformer.yaml	
+exgone	S:2023.12	sas-bases/examples/backup/sas-scan-job-template.yaml	
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkit-client-certs.yaml	
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkit-daemon-certs.yaml	
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/buildkitd.yaml	
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/podtemplate.yaml		buildkit
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/sa.yaml		buildkit
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/setuserns.yaml	
+exgone	S:2023.12	sas-bases/examples/sas-model-publish/buildkit/storage.yaml		buildkit
+exgone	S:2024.01	sas-bases/examples/data-agent-server-tenant/single-tenant-cronjob-rbac-transformer.yaml	examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml
+exgone	S:2024.01	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-colocated-rbac-transformer.yaml	examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml
+exgone	S:2024.02	sas-bases/examples/azure/blob/configmaps.yaml	
+exgone	S:2024.02	sas-bases/examples/azure/blob/secrets.yaml	
+exgone	S:2024.02	sas-bases/examples/azure/blob/transformers.yaml	
+exgone	S:2024.03	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources-mt.yaml	
+exgone	L:2024.03	sas-bases/examples/azure/blob/configmaps.yaml	
+exgone	L:2024.03	sas-bases/examples/azure/blob/secrets.yaml	
+exgone	L:2024.03	sas-bases/examples/azure/blob/transformers.yaml	
+exgone	L:2024.03	sas-bases/examples/backup/configure/sas-scan-job-modify-resources-transformer.yaml	examples/backup/configure/sas-backup-job-modify-fsgroup-transformer.yaml examples/backup/configure/sas-scheduled-backup-all-sources-change-default-schedule.yaml examples/backup/configure/sas-scheduled-backup-incr-job-change-default-schedule.yaml
+exgone	L:2024.03	sas-bases/examples/backup/sas-scan-job-template.yaml	examples/backup/configure/sas-backup-job-modify-fsgroup-transformer.yaml examples/backup/configure/sas-scheduled-backup-all-sources-change-default-schedule.yaml examples/backup/configure/sas-scheduled-backup-incr-job-change-default-schedule.yaml
+exgone	L:2024.03	sas-bases/examples/data-agent-server-tenant/single-tenant-cronjob-rbac-transformer.yaml	examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml
+exgone	L:2024.03	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-colocated-rbac-transformer.yaml	examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml
+exgone	L:2024.03	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources-mt.yaml	
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/buildkit-client-certs.yaml	
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/buildkit-daemon-certs.yaml	
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/buildkitd.yaml	
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/podtemplate.yaml		buildkit
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/sa.yaml		buildkit
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/setuserns.yaml	
+exgone	L:2024.03	sas-bases/examples/sas-model-publish/buildkit/storage.yaml		buildkit
+exgone	S:2024.04	sas-bases/examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml	
+exgone	S:2024.04	sas-bases/examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml	
+exgone	S:2024.07	sas-bases/examples/backup/configure/sas-backup-copy-job-modify-resources-transformer.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
+exgone	S:2024.07	sas-bases/examples/backup/sas-backup-copy-job.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
+exgone	S:2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-disable-patch-transformer.yaml	
+exgone	S:2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-disable.yaml	
+exgone	S:2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-enable.yaml	
+exgone	S:2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-disable.yaml	
+exgone	S:2024.07	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-enable.yaml	
+exgone	S:2024.09	sas-bases/examples/security/container-security/update-fsgroup.yaml	examples/security/container-security/configmap-inputs.yaml
+exgone	L:2024.09	sas-bases/examples/backup/configure/sas-backup-copy-job-modify-resources-transformer.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
+exgone	L:2024.09	sas-bases/examples/backup/sas-backup-copy-job.yaml	examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml
+exgone	L:2024.09	sas-bases/examples/data-agent-server-tenant/multi-tenant-rbac-transformer.yaml	
+exgone	L:2024.09	sas-bases/examples/data-agent-server-tenant/single-tenant-rbac-transformer.yaml	
+exgone	L:2024.09	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-disable-patch-transformer.yaml	examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml
+exgone	L:2024.09	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-disable.yaml	examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml
+exgone	L:2024.09	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-daemonset-enable.yaml	examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml
+exgone	L:2024.09	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-disable.yaml	examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml
+exgone	L:2024.09	sas-bases/examples/sas-workload-orchestrator/enable-disable/sas-workload-orchestrator-patch-statefulset-enable.yaml	examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml
+exgone	L:2024.09	sas-bases/examples/security/container-security/update-fsgroup.yaml	examples/security/container-security/configmap-inputs.yaml
+exgone	S:2024.11	sas-bases/examples/multi-tenant/sas-programming-environment/podtemplates-add-volume-subpath.yaml	
+exgone	S:2024.11	sas-bases/examples/multi-tenant/sasdefault.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources.yaml	examples/sas-event-stream-processing-studio-app/storage/esp-storage-size-transformer.yaml
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/kustomization-offboard.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/kustomization-onboard.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/tenant-job-service-account-role.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/tenant-offboard-job-tls-transformer.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/tenant-offboard-job.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/tenant-onboard-job-tls-transformer.yaml	
+exgone	S:2024.11	sas-bases/examples/sas-tenant-job/tenant-onboard-job.yaml	
+exgone	S:2024.12	sas-bases/examples/redis/operator/redis-disable-persistence.yaml	
+exgone	S:2024.12	sas-bases/examples/redis/operator/redis-modify-cluster-replicas.yaml	
+exgone	S:2024.12	sas-bases/examples/redis/operator/redis-modify-server-config.yaml	
+exgone	S:2024.12	sas-bases/examples/redis/operator/redis-modify-storage.yaml	
+exgone	S:2025.02	sas-bases/examples/sas-risk-cirrus-alm/resources/alm_transform.yaml	examples/sas-risk-cirrus-alm/configuration.env
+exgone	S:2025.02	sas-bases/examples/sas-risk-cirrus-mrm/resources/mrm_transform.yaml	examples/sas-risk-cirrus-mrm/configuration.env
+exgone	S:2025.02	sas-bases/examples/sas-risk-cirrus-rcc/resources/core_transform.yaml	examples/sas-risk-cirrus-rcc/configuration.env
+exgone	S:2025.02	sas-bases/examples/sas-risk-cirrus-rfm/resources/rfm_transform.yaml	examples/sas-risk-cirrus-rfm/configuration.env
+exgone	S:2025.02	sas-bases/examples/sas-risk-cirrus-rm/resources/rm_transform.yaml	examples/sas-risk-cirrus-rm/configuration.env
+exgone	S:2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml	
+exgone	S:2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml	
+exgone	S:2025.03	sas-bases/examples/crunchydata/pgo4upgrade/pgtask-rmdata.yaml	
+exgone	S:2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-sa.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	S:2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-storage.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	S:2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/updateJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml	buildkit
+exgone	L:2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-cds-transformer.yaml	
+exgone	L:2025.03	sas-bases/examples/crunchydata/pgo4upgrade/crunchy-upgrade-platform-transformer.yaml	
+exgone	L:2025.03	sas-bases/examples/crunchydata/pgo4upgrade/pgtask-rmdata.yaml	
+exgone	L:2025.03	sas-bases/examples/multi-tenant/sas-programming-environment/podtemplates-add-volume-subpath.yaml	
+exgone	L:2025.03	sas-bases/examples/multi-tenant/sasdefault.yaml	
+exgone	L:2025.03	sas-bases/examples/redis/operator/redis-disable-persistence.yaml	
+exgone	L:2025.03	sas-bases/examples/redis/operator/redis-modify-cluster-replicas.yaml	
+exgone	L:2025.03	sas-bases/examples/redis/operator/redis-modify-server-config.yaml	
+exgone	L:2025.03	sas-bases/examples/redis/operator/redis-modify-storage.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-sa.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	L:2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-storage.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml
+exgone	L:2025.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/updateJobtemplate.yaml	examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml	buildkit
+exgone	L:2025.03	sas-bases/examples/sas-event-stream-processing-studio-app/pvc/resources.yaml	examples/sas-event-stream-processing-studio-app/storage/esp-storage-size-transformer.yaml
+exgone	L:2025.03	sas-bases/examples/sas-risk-cirrus-alm/resources/alm_transform.yaml	examples/sas-risk-cirrus-alm/configuration.env
+exgone	L:2025.03	sas-bases/examples/sas-risk-cirrus-mrm/resources/mrm_transform.yaml	examples/sas-risk-cirrus-mrm/configuration.env
+exgone	L:2025.03	sas-bases/examples/sas-risk-cirrus-rcc/resources/core_transform.yaml	examples/sas-risk-cirrus-rcc/configuration.env
+exgone	L:2025.03	sas-bases/examples/sas-risk-cirrus-rfm/resources/rfm_transform.yaml	examples/sas-risk-cirrus-rfm/configuration.env
+exgone	L:2025.03	sas-bases/examples/sas-risk-cirrus-rm/resources/rm_transform.yaml	examples/sas-risk-cirrus-rm/configuration.env
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/kustomization-offboard.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/kustomization-onboard.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job-tls-transformer.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/resetpw/tenant-resetpw-job.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/tenant-job-service-account-role.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/tenant-offboard-job-tls-transformer.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/tenant-offboard-job.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/tenant-onboard-job-tls-transformer.yaml	
+exgone	L:2025.03	sas-bases/examples/sas-tenant-job/tenant-onboard-job.yaml	
+exgone	S:2025.06	sas-bases/examples/backup/sas-adhoc-backup-job-template.yaml	
+exgone	S:2025.06	sas-bases/examples/backup/sas-scheduled-backup-job-template.yaml	
+exgone	S:2025.08	sas-bases/examples/data-quality/storageclass/storage-class-transformer.yaml	examples/data-quality/storagesize/configuration.env
+exgone	S:2025.08	sas-bases/examples/kerberos/http/configmaps.yaml	examples/kerberos/http/configuration.env	http
+exgone	S:2025.08	sas-bases/examples/kerberos/http/secrets.yaml	examples/kerberos/http/configuration.env	http
+exgone	S:2025.09	sas-bases/examples/sas-cirrus-watchlist-screening/resources/generators.yaml	
+exgone	S:2025.09	sas-bases/examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml	
+exgone	S:2025.09	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml	
+exgone	S:2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/sa.yaml		kaniko
+exgone	S:2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/storage.yaml		kaniko
+exgone	S:2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/updateJobtemplate.yaml	
+exgone	S:2025.09	sas-bases/examples/sas-model-publish/git/storage.yaml	examples/sas-model-publish/git/configuration.env
+exgone	S:2025.09	sas-bases/examples/sas-model-publish/kaniko/podtemplate.yaml	examples/sas-model-publish/git/configuration.env
+exgone	S:2025.09	sas-bases/examples/sas-model-publish/kaniko/sa.yaml	examples/sas-model-publish/git/configuration.env
+exgone	S:2025.09	sas-bases/examples/sas-model-publish/kaniko/storage.yaml	examples/sas-model-publish/git/configuration.env
+exgone	L:2025.09	sas-bases/examples/backup/sas-adhoc-backup-job-template.yaml	
+exgone	L:2025.09	sas-bases/examples/backup/sas-scheduled-backup-job-template.yaml	
+exgone	L:2025.09	sas-bases/examples/data-quality/storageclass/storage-class-transformer.yaml	examples/data-quality/storagesize/configuration.env
+exgone	L:2025.09	sas-bases/examples/kerberos/http/configmaps.yaml	examples/kerberos/http/configuration.env	http
+exgone	L:2025.09	sas-bases/examples/kerberos/http/secrets.yaml	examples/kerberos/http/configuration.env	http
+exgone	L:2025.09	sas-bases/examples/sas-data-agent-server-colocated/multi-tenant-rbac-transformer.yaml	
+exgone	L:2025.09	sas-bases/examples/sas-data-agent-server-colocated/single-tenant-rbac-transformer.yaml	
+exgone	L:2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/sa.yaml		kaniko
+exgone	L:2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/storage.yaml		kaniko
+exgone	L:2025.09	sas-bases/examples/sas-decisions-runtime-builder/kaniko/updateJobtemplate.yaml	
+exgone	L:2025.09	sas-bases/examples/sas-model-publish/git/storage.yaml	examples/sas-model-publish/git/configuration.env
+exgone	L:2025.09	sas-bases/examples/sas-model-publish/kaniko/podtemplate.yaml	examples/sas-model-publish/git/configuration.env
+exgone	L:2025.09	sas-bases/examples/sas-model-publish/kaniko/sa.yaml	examples/sas-model-publish/git/configuration.env
+exgone	L:2025.09	sas-bases/examples/sas-model-publish/kaniko/storage.yaml	examples/sas-model-publish/git/configuration.env
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-job-template.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/sa.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/storage.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml	
+exgone	S:2025.10	sas-bases/examples/sas-risk-cirrus-krm/resources/krm_transform.yaml	examples/sas-risk-cirrus-krm/resources/configuration.env
+exgone	S:2025.12	sas-bases/examples/configure-elasticsearch/internal/topology/single-node-topology.yaml	examples/configure-elasticsearch/internal/topology/update-heapsize-single-nodeset.yaml
+exgone	S:2025.12	sas-bases/examples/sas-detection/container-configuration-secure.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/container-configuration.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/detection-engine-deployment.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/ingress-setup-insecure.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/ingress-setup-passthrough-tls.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/ingress-setup-secure.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/openshift-route-passthrough-mtls.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/openshift-route.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-detection/roles-and-rolebinding.yaml	examples/sas-detection/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-daemonset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-host-user-defined-resources-script-storage.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	S:2025.12	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-statefulset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-backup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-common-backup-data-storage-class-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-common-backup-data-storage-size-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-all-sources-change-default-schedule.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-incr-job-change-default-schedule.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/backup/configure/sas-scheduled-backup-job-change-default-backup-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	S:2026.02	sas-bases/examples/migration/configure/sas-migration-job-modify-resources-transformer.yaml	
+exgone	S:2026.02	sas-bases/examples/restore/configure/sas-restore-job-modify-resources-transformer.yaml	examples/restore/sas-restore-config.env
+exgone	S:2026.02	sas-bases/examples/sas-rfc-solution-workloads/install/tls-certificates.yaml	examples/sas-rfc-solution-workloads/install/envoy.yaml examples/sas-rfc-solution-workloads/install/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/fullstack-mtls-cert-manager-config.yaml
+exgone	S:2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/alert-gen-bdsl.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	S:2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-admin-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	S:2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-async-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	S:2026.02	sas-bases/examples/sas-watch-config/sample/visualinvestigator/sas-watchlist-screening-rt-patch.yaml	examples/sas-watch-config/sample/base/rws-contour.yaml
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/deployment.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/envoy.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/frontdoor-mtls-cert-manager-config.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/fullstack-mtls-cert-manager-config.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/image-pull-secrets.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/messaging-secret-patch.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/namespace.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/rbac.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime-secrets.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	S:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/settings.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/main/deployment.yaml (+8 more)	install
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-backup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-backup-pv-copy-cleanup-job-modify-resources-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-common-backup-data-storage-class-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-common-backup-data-storage-size-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-scheduled-backup-all-sources-change-default-schedule.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-scheduled-backup-incr-job-change-default-schedule.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/backup/configure/sas-scheduled-backup-job-change-default-backup-transformer.yaml	examples/backup/sas-backup-config.env
+exgone	L:2026.03	sas-bases/examples/configure-elasticsearch/internal/topology/single-node-topology.yaml	examples/configure-elasticsearch/internal/topology/update-heapsize-single-nodeset.yaml
+exgone	L:2026.03	sas-bases/examples/migration/configure/sas-migration-job-modify-resources-transformer.yaml	
+exgone	L:2026.03	sas-bases/examples/restore/configure/sas-restore-job-modify-resources-transformer.yaml	examples/restore/sas-restore-config.env
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-client-certs.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkit-daemon-certs.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/buildkitd.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/publish-job-template.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/sa.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/storage.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-decisions-runtime-builder/buildkit/update-job-template.yaml	
+exgone	L:2026.03	sas-bases/examples/sas-detection/container-configuration-secure.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/container-configuration.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/detection-engine-deployment.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/ingress-setup-insecure.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/ingress-setup-passthrough-tls.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/ingress-setup-secure.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/openshift-route-passthrough-mtls.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/openshift-route.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-detection/roles-and-rolebinding.yaml	examples/sas-detection/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/deployment.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/image-pull-secrets.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/messaging-secret-patch.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/namespace.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/rbac.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime-secrets.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/runtime.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-rfc-solution-workloads/install/settings.properties	examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/frontdoor-mtls-fullstack-tls-cert-manager-config.yaml examples/sas-rfc-solution-workloads/install/cert-manager/fullstack-mtls-cert-manager-config.yaml (+9 more)	install
+exgone	L:2026.03	sas-bases/examples/sas-risk-cirrus-krm/resources/krm_transform.yaml	examples/sas-risk-cirrus-krm/resources/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-daemonset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-host-user-defined-resources-script-storage.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-initial-configuration-change.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-prometheus-pushgateway-url.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	L:2026.03	sas-bases/examples/sas-workload-orchestrator/configure/sas-workload-orchestrator-statefulset-resources.yaml	examples/sas-workload-orchestrator-server/configure/configuration.env examples/sas-workload-orchestrator-server/configure/sas-workload-orchestrator-server-host-user-defined-resources-script-storage.yaml examples/sas-workload-orchestrator/configure/configuration.env
+exgone	S:2026.06	sas-bases/examples/gateway-configuration/httproute-target-gateway-listener-input-configmap-generator.yaml	examples/gateway-configuration/httproute-configuration-inputs.yaml examples/gateway-configuration/listenerset.yaml
+exgone	S:2026.06	sas-bases/examples/sas-rfc-solution-workloads/install/main/namespace.yaml	
+exgone	S:2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
+exgone	S:2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-payments-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
+exgone	S:2026.07	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+10 more)
+exgone	S:2026.09	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-rep-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml
+exgone	S:2026.09	sas-bases/examples/sas-watch-config/sample/rws-security/rws-add-custom-ca-base.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml
+exgone	L:2026.09	sas-bases/examples/cas/configure/cas-enable-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+exgone	L:2026.09	sas-bases/examples/cas/configure/cas-enable-default-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+exgone	L:2026.09	sas-bases/examples/sas-rfc-solution-workloads/install/main/namespace.yaml	examples/sas-rfc-solution-workloads/install/cert-manager/passthrough-mtls-cert-manager-config.yaml
+exgone	L:2026.09	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+12 more)
+exgone	L:2026.09	sas-bases/examples/sas-watch-config/sample/base/database/db.changelog-vi-postgres.yaml	examples/sas-watch-config/sample/base/database/db.changelog-rws-procs.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-va-reports.yaml examples/sas-watch-config/sample/base/database/db.changelog-rws-vi-entities.yaml (+12 more)
+exgone	S:2026.11	sas-bases/examples/cas/configure/cas-enable-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+exgone	S:2026.11	sas-bases/examples/cas/configure/cas-enable-default-backing-store.yaml	examples/cas/configure/cas-configure-backing-store.yaml
+exgone	S:2026.12	sas-bases/examples/sas-event-stream-processing-studio-app/storage/esp-storage-size-transformer.yaml	
+exgone	S:2026.12	sas-bases/examples/sas-migration-manager/scale-migration-on.yaml	
+exgone	S:2026.12	sas-bases/examples/sas-risk-cirrus-ecl/configuration.env	
+exgone	S:2026.12	sas-bases/examples/sas-risk-cirrus-ecl/sas-risk-cirrus-ecl-secret.env	
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/bdsl/bdsl.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/rws-admin-route.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)	base
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/rws-contour.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)	base
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/rws-image-pull-secrets.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/rws-ingress.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)	base
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/rws-rt-route.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)	base
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/base/rws-settings.yaml	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)
+exgone	S:2026.12	sas-bases/examples/sas-watch-config/sample/settings.properties	examples/sas-watch-config/sample/base/bdsl/admin.yaml examples/sas-watch-config/sample/base/bdsl/alert.yaml examples/sas-watch-config/sample/base/bdsl/async.yaml (+15 more)
 pycfg	default.cflags	1	-fPIC
 pycfg	default.configure_opts	1	--enable-optimizations
 pycfg	default.pip_install_nobinary	1	Prophet sas_kernel
@@ -3619,17 +4274,17 @@ pycfg	default.pip_install_packages	1	Prophet sas_kernel matplotlib sasoptpy sas-
 pycfg	default.python_signature	1	https://www.python.org/ftp/python/3.8.11/Python-3.8.11.tgz.asc
 pycfg	default.python_signer	1	https://keybase.io/ambv/pgp_keys.asc
 pycfg	default.python_tarball	1	https://www.python.org/ftp/python/3.8.11/Python-3.8.11.tgz
-pycfg	default_py.cflags	3,10,12-46,48-61	-fPIC
-pycfg	default_py.configure_opts	3,10,12-46,48-61	--enable-optimizations
-pycfg	default_py.pip_extra_url	33-46,48-61	none
-pycfg	default_py.pip_index_url	33-46,48-61	none
+pycfg	default_py.cflags	3,10,12-46,48-62	-fPIC
+pycfg	default_py.configure_opts	3,10,12-46,48-62	--enable-optimizations
+pycfg	default_py.pip_extra_url	33-46,48-62	none
+pycfg	default_py.pip_index_url	33-46,48-62	none
 pycfg	default_py.pip_install_nobinary	3	Prophet sas_kernel
 pycfg	default_py.pip_install_opts	10,12-28,30	--force-reinstall
-pycfg	default_py.pip_install_opts	29,31-46,48-61	--upgrade
+pycfg	default_py.pip_install_opts	29,31-46,48-62	--upgrade
 pycfg	default_py.pip_install_packages	43-46,48-49	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations numpy==1.26.4
 pycfg	default_py.pip_install_packages	50	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations numpy==1.26.4 pandas==2.3.3
 pycfg	default_py.pip_install_packages	51-55	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations pandas==2.3.3 numpy==1.26.4
-pycfg	default_py.pip_install_packages	56-61	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations pandas==2.3.3 numpy==2.4.6
+pycfg	default_py.pip_install_packages	56-62	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow great-expectations pandas==2.3.3 numpy==2.4.6
 pycfg	default_py.pip_install_packages	15-26	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations==0.16.8
 pycfg	default_py.pip_install_packages	3	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim
 pycfg	default_py.pip_install_packages	10,12	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy rpy2 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib sas-ipc-queue great-expectations==0.15.49
@@ -3640,648 +4295,1085 @@ pycfg	default_py.pip_install_packages	29-36	Prophet sas_kernel matplotlib sasopt
 pycfg	default_py.pip_install_packages	27	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy==1.10 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations==0.16.8
 pycfg	default_py.pip_install_packages	28	Prophet sas_kernel matplotlib sasoptpy sas-esppy NeuralProphet scipy==1.10 Flask XGBoost TensorFlow pybase64 scikit-learn statsmodels sympy mlxtend Skl2onnx nbeats-pytorch ESRNN onnxruntime opencv-python zipfile38 json2 pyenchant nltk spacy gensim pyarrow hnswlib==0.7.0 sas-ipc-queue great-expectations==0.16.8 pydantic
 pycfg	default_py.pip_local_packages	36-46,48-49	false
-pycfg	default_py.pip_local_packages	50-61	true
-pycfg	default_py.pip_r_packages	17-46,48-61	rpy2
+pycfg	default_py.pip_local_packages	50-62	true
+pycfg	default_py.pip_r_packages	17-46,48-62	rpy2
 pycfg	default_py.pip_r_packages	15-16	rpy2==3.5.12
-pycfg	default_py.pip_r_profile	16-46,48-61	default_r
+pycfg	default_py.pip_r_profile	16-46,48-62	default_r
 pycfg	default_py.python_signature	27-31	https://www.python.org/ftp/python/3.10.14/Python-3.10.14.tgz.asc
 pycfg	default_py.python_signature	32-46	https://www.python.org/ftp/python/3.11.10/Python-3.11.10.tgz.asc
 pycfg	default_py.python_signature	48-61	https://www.python.org/ftp/python/3.12.12/Python-3.12.12.tgz.asc
+pycfg	default_py.python_signature	62	https://www.python.org/ftp/python/3.12.15/Python-3.12.15.tgz.asc
 pycfg	default_py.python_signature	3	https://www.python.org/ftp/python/3.8.13/Python-3.8.13.tgz.asc
 pycfg	default_py.python_signature	10	https://www.python.org/ftp/python/3.8.15/Python-3.8.15.tgz.asc
 pycfg	default_py.python_signature	12	https://www.python.org/ftp/python/3.8.16/Python-3.8.16.tgz.asc
 pycfg	default_py.python_signature	13-26	https://www.python.org/ftp/python/3.9.16/Python-3.9.16.tgz.asc
-pycfg	default_py.python_signer	48-61	https://github.com/Yhg1s.gpg
+pycfg	default_py.python_signer	48-62	https://github.com/Yhg1s.gpg
 pycfg	default_py.python_signer	3,10,12-26	https://keybase.io/ambv/pgp_keys.asc
 pycfg	default_py.python_signer	27-46	https://keybase.io/pablogsal/pgp_keys.asc
 pycfg	default_py.python_tarball	27-31	https://www.python.org/ftp/python/3.10.14/Python-3.10.14.tgz
 pycfg	default_py.python_tarball	32-46	https://www.python.org/ftp/python/3.11.10/Python-3.11.10.tgz
 pycfg	default_py.python_tarball	48-61	https://www.python.org/ftp/python/3.12.12/Python-3.12.12.tgz
+pycfg	default_py.python_tarball	62	https://www.python.org/ftp/python/3.12.15/Python-3.12.15.tgz
 pycfg	default_py.python_tarball	3	https://www.python.org/ftp/python/3.8.13/Python-3.8.13.tgz
 pycfg	default_py.python_tarball	10	https://www.python.org/ftp/python/3.8.15/Python-3.8.15.tgz
 pycfg	default_py.python_tarball	12	https://www.python.org/ftp/python/3.8.16/Python-3.8.16.tgz
 pycfg	default_py.python_tarball	13-26	https://www.python.org/ftp/python/3.9.16/Python-3.9.16.tgz
-pycfg	default_r.cflags	3,10,12-46,48-61	-fPIC
+pycfg	default_r.cflags	3,10,12-46,48-62	-fPIC
 pycfg	default_r.configure_opts	3	--enable-memory-profiling --enable-R-shlib --with-blas --with-lapack --with-readline=no --with-x=no
 pycfg	default_r.configure_opts	10,12-46	--enable-memory-profiling --enable-R-shlib --with-blas --with-lapack --with-readline=no --with-x=no --enable-BLAS-shlib
-pycfg	default_r.configure_opts	48-61	--enable-memory-profiling --enable-R-shlib --with-lapack=-llapack64 --with-blas=-lblas64 --with-readline=no --with-x=no --enable-BLAS-shlib
-pycfg	default_r.local_packages	57-61	false
+pycfg	default_r.configure_opts	48-62	--enable-memory-profiling --enable-R-shlib --with-lapack=-llapack64 --with-blas=-lblas64 --with-readline=no --with-x=no --enable-BLAS-shlib
+pycfg	default_r.local_packages	57-62	false
 pycfg	default_r.local_packages	56	true
 pycfg	default_r.packages	50-53	R6 dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger knitr haven svglite plotly
-pycfg	default_r.packages	54-61	R6 dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger knitr haven svglite plotly gt
+pycfg	default_r.packages	54-62	R6 dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger knitr haven svglite plotly gt
 pycfg	default_r.packages	3,10,12-35	dplyr jsonlite httr tidyverse randomForest xgboost forecast
 pycfg	default_r.packages	36-46,48-49	dplyr jsonlite httr tidyverse randomForest xgboost forecast arrow logger
-pycfg	default_r.pkg_repos	20-46,48-61	https://cran.rstudio.com/ http://cran.rstudio.com/ https://cloud.r-project.org/ http://cloud.r-project.org/
+pycfg	default_r.pkg_repos	20-46,48-62	https://cran.rstudio.com/ http://cran.rstudio.com/ https://cloud.r-project.org/ http://cloud.r-project.org/
 pycfg	default_r.r_tarball	3,10	https://cloud.r-project.org/src/base/R-4/R-4.2.2.tar.gz
 pycfg	default_r.r_tarball	12-26	https://cloud.r-project.org/src/base/R-4/R-4.2.3.tar.gz
 pycfg	default_r.r_tarball	27-46	https://cloud.r-project.org/src/base/R-4/R-4.3.3.tar.gz
-pycfg	default_r.r_tarball	48-61	https://cloud.r-project.org/src/base/R-4/R-4.4.3.tar.gz
-pycfg	global.dry_run	20-46,48-61	false
-pycfg	global.enabled	1,3,10,12-46,48-61	false
-pycfg	global.http_proxy	30-46,48-61	none
-pycfg	global.https_proxy	30-46,48-61	none
+pycfg	default_r.r_tarball	48-62	https://cloud.r-project.org/src/base/R-4/R-4.4.3.tar.gz
+pycfg	global.dry_run	20-46,48-62	false
+pycfg	global.enabled	1,3,10,12-46,48-62	false
+pycfg	global.http_proxy	30-46,48-62	none
+pycfg	global.https_proxy	30-46,48-62	none
 pycfg	global.profiles	1	default
-pycfg	global.pvc	1,3,10,12-46,48-61	/opt/sas/viya/home/sas-pyconfig
-pycfg	global.python_enabled	3,10,12-46,48-61	false
-pycfg	global.python_profiles	3,10,12-46,48-61	default_py
-pycfg	global.r_enabled	3,10,12-46,48-61	false
-pycfg	global.r_profiles	3,10,12-46,48-61	default_r
-note	2022.09	B	CAS Configuration Change
-note	2022.09	B	Changes for cert-manager in kustomization.yaml
-note	2022.09	B	Changes to Cross-Origin Resource Sharing Configuration
-note	2022.09	B	Configuration File Changes
-note	2022.09	B	Configure Internal Instances of PostgreSQL
-note	2022.09	B	Connect Workload Class Changes
-note	2022.09	B	Default Certificate Generator Change
-note	2022.09	B	Delete espserver before the Update
-note	2022.09	B	Directory Name Change
-note	2022.09	B	Kubernetes Server-Side Apply
-note	2022.09	B	Reduce Required Memory for SAS Conversation Designer
-note	2022.09	B	Removal: $deploy/sas-bases/overlays/network/ingress Directory
-note	2022.09	B	Remove Redis Objects
-note	2022.09	B	Replace YAML File for SAS Configurator for Open Source
-note	2022.09	B	SAS Configurator for Open Source Upgrade
-note	2022.09	B	Same-Site Transformer Change
-note	2022.09	B	Scale Down Consul Before Update
-note	2022.09	B	Update the SAS Viya Platform Deployment Operator
-note	2022.09	B	Updates to cachelocator and cacheserver Services
-note	2022.09	A	Required PostgreSQL Configuration
-note	2022.09	A	Update CAS Servers
-note	2022.09	A	Verify pgBackRest Backup Schedule
-note	2022.10	B	CAS Configuration Change
-note	2022.10	B	CAS and seccomp Mode Changes
-note	2022.10	B	Changes in GID and UID Management for Identities Microservice
-note	2022.10	B	Configuration File Changes
-note	2022.10	B	Delete espserver before the Update
-note	2022.10	B	General Update Considerations
-note	2022.10	B	Remove Redis Objects
-note	2022.10	B	SAS Configurator for Open Source Upgrade
-note	2022.10	B	Support for Updates to Red Hat OpenShift Deployments with Crunchy Data 4
-note	2022.10	B	Update the mirror.yaml File
-note	2022.10	B	Update to Crunchy Data 5 for External Instances of PostgreSQL
-note	2022.10	B	Update to Crunchy Data 5 for Internal Instances of PostgreSQL
-note	2022.10	B	Updates to cachelocator and cacheserver Services
-note	2022.10	A	Finish Upgrading Crunchy Data
-note	2022.10	A	Update CAS Servers
-note	2022.11	B	Add CDS PostgreSQL to SAS Dynamic Actuarial Modeling
-note	2022.11	B	Add CDS PostgreSQL to SAS Model Risk Management
-note	2022.11	B	Delete espserver before the Update
-note	2022.11	B	Required PersistentVolumeClaim with RWX Permissions
-note	2022.11	B	SAS Configurator for Open Source Configuration Change
-note	2022.11	A	Remove cachelocator and cacheserver PVCs
-note	2022.11	A	Update CAS Servers
-note	2022.12	B	Delete espserver before the Update
-note	2022.12	B	Required PersistentVolumeClaim with RWX Permissions
-note	2022.12	B	Update Warning
-note	2022.12	A	Remove cachelocator and cacheserver PVCs
-note	2022.12	A	Update CAS Servers
-note	2023.01	B	Add CDS PostgreSQL to SAS Risk Engine
-note	2023.01	B	Delete espserver before the Update
-note	2023.01	B	Delete sas-risk-samples Job
-note	2023.01	B	Required PersistentVolumeClaim with RWX Permissions
-note	2023.01	A	Remove cachelocator and cacheserver PVCs
-note	2023.01	A	Update CAS Servers
-note	2023.02	B	Delete espserver before the Update
-note	2023.02	B	Modified change-viya-volume-storage-class.yaml File
-note	2023.02	A	Update CAS Servers
-note	2023.03	B	Add CDS PostgreSQL to SAS Dynamic Actuarial Modeling
-note	2023.03	B	Add CDS PostgreSQL to SAS Model Risk Management
-note	2023.03	B	Add CDS PostgreSQL to SAS Risk Engine
-note	2023.03	B	CAS and seccomp Mode Changes
-note	2023.03	B	Changes in GID and UID Management for Identities Microservice
-note	2023.03	B	Configuration File Changes
-note	2023.03	B	Delete espserver before the Update
-note	2023.03	B	Delete sas-risk-samples Job
-note	2023.03	B	Modified change-viya-volume-storage-class.yaml File
-note	2023.03	B	Required PersistentVolumeClaim with RWX Permissions
-note	2023.03	B	Revised SAS Configurator for Open Source Transformer
-note	2023.03	B	SAS Configurator for Open Source Configuration Change
-note	2023.03	B	SAS Viya Platform Deployment Operator Requires an Update
-note	2023.03	B	Update Transformer File
-note	2023.03	B	Update Warning
-note	2023.03	B	Update the mirror.yaml File
-note	2023.03	B	Update to Crunchy Data 5 for External Instances of PostgreSQL
-note	2023.03	B	Update to Crunchy Data 5 for Internal Instances of PostgreSQL
-note	2023.03	B	Updates to cachelocator and cacheserver Services
-note	2023.03	A	Finish Upgrading Crunchy Data
-note	2023.03	A	Remove cachelocator and cacheserver PVCs
-note	2023.03	A	Update CAS Servers
-note	2023.04	B	Avoid Updating to Version 2023.04
-note	2023.04	B	Delete espserver before the Update
-note	2023.04	B	Modified change-viya-volume-storage-class.yaml File
-note	2023.04	B	Revised SAS Configurator for Open Source Transformer
-note	2023.04	B	Update Transformer File
-note	2023.04	A	Update CAS Servers
-note	2023.05	B	Delete espserver before the Update
-note	2023.05	B	Revised SAS Configurator for Open Source Transformer
-note	2023.05	A	Update CAS Servers
-note	2023.06	B	Delete espserver before the Update
-note	2023.06	B	Revised SAS Configurator for Open Source Transformer
-note	2023.06	B	Update Transformer File
-note	2023.06	A	Update CAS Servers
-note	2023.07	B	Delete espserver before the Update
-note	2023.07	B	Revised SAS Configurator for Open Source Transformer
-note	2023.07	B	SAS Risk Modeling Requires a Git Repository
-note	2023.07	A	Update CAS Servers
-note	2023.08	B	Delete espserver before the Update
-note	2023.08	B	Revised SAS Configurator for Open Source Transformer
-note	2023.08	B	SAS Risk Modeling Requires a Git Repository
-note	2023.08	B	SAS Workload Orchestrator Included in Deployment by Default
-note	2023.08	A	Update CAS Servers
-note	2023.09	B	Configuration for Workflow Service Tasks
-note	2023.09	B	Configure qpStartupOptions for SAS Environment Manager
-note	2023.09	B	Delete espserver before the Update
-note	2023.09	B	SAS Risk Modeling Requires a Git Repository
-note	2023.09	A	Crunchy Data seccompProfile Patch
-note	2023.09	A	Update CAS Servers
-note	2023.10	B	Configuration for Workflow Service Tasks
-note	2023.10	B	Configure qpStartupOptions for SAS Environment Manager
-note	2023.10	B	Delete espserver before the Update
-note	2023.10	B	Modified change-viya-volume-storage-class.yaml File
-note	2023.10	B	New File Required for OpenShift Container Registry
-note	2023.10	B	Remove Transformer from kustomization yaml File
-note	2023.10	B	Revised SAS Configurator for Open Source Transformer
-note	2023.10	B	SAS Risk Modeling Requires a Git Repository
-note	2023.10	B	SAS Workload Orchestrator Included in Deployment by Default
-note	2023.10	B	Update Transformer File
-note	2023.10	B	Updated Security Resource File
-note	2023.10	A	Crunchy Data seccompProfile Patch
-note	2023.10	A	Delete Crunchy Data Operator Upgrade Deployment
-note	2023.10	A	Update CAS Servers
-note	2023.11	B	Configure qpStartupOptions for SAS Environment Manager
-note	2023.11	B	Delete espserver before the Update
-note	2023.11	B	Remove Transformer from kustomization yaml File
-note	2023.11	A	Crunchy Data seccompProfile Patch
-note	2023.11	A	Delete Crunchy Data Operator Upgrade Deployment
-note	2023.11	A	Update CAS Servers
-note	2023.12	B	Change to SingleStore Cluster Definition
-note	2023.12	B	Delete espserver before the Update
-note	2023.12	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
-note	2023.12	A	Crunchy Data seccompProfile Patch
-note	2023.12	A	Update CAS Servers
-note	2024.01	B	Delete espserver before the Update
-note	2024.01	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
-note	2024.01	A	Crunchy Data seccompProfile Patch
-note	2024.01	A	Update CAS Servers
-note	2024.02	B	Changes to Client Requirements
-note	2024.02	B	Delete espserver before the Update
-note	2024.02	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
-note	2024.02	B	Scale Down Pods Before Update
-note	2024.02	A	Crunchy Data seccompProfile Patch
-note	2024.02	A	Remove Row-Level Bypass Privileges
-note	2024.02	A	Scale Up Pods After Update
-note	2024.02	A	Update CAS Servers
-note	2024.03	B	Change to SingleStore Cluster Definition
-note	2024.03	B	Changes to Client Requirements
-note	2024.03	B	Configure qpStartupOptions for SAS Environment Manager
-note	2024.03	B	Delete espserver before the Update
-note	2024.03	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
-note	2024.03	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices
-note	2024.03	B	Remove Transformer from kustomization yaml File
-note	2024.03	B	Required Ingress Controller Configuration
-note	2024.03	B	Required Transformer for SAS Event Stream Manager
-note	2024.03	B	Required Transformer for SAS Event Stream Processing Studio
-note	2024.03	B	Save espserver Resources
-note	2024.03	B	Scale Down Pods Before Update
-note	2024.03	B	Support for Apache Airflow
-note	2024.03	A	Crunchy Data seccompProfile Patch
-note	2024.03	A	Delete Crunchy Data Operator Upgrade Deployment
-note	2024.03	A	Remove Row-Level Bypass Privileges
-note	2024.03	A	Restore Projects After Update
-note	2024.03	A	Scale Up Pods After Update
-note	2024.03	A	Update CAS Servers
-note	2024.04	C	Pods Removed
-note	2024.04	B	Delete espserver before the Update
-note	2024.04	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
-note	2024.04	B	SAS Configurator for Open Source Requires SCC for OpenShift
-note	2024.04	B	Save espserver Resources
-note	2024.04	A	Crunchy Data seccompProfile Patch
-note	2024.04	A	Restore Projects After Update
-note	2024.04	A	Update CAS Servers
-note	2024.05	C	Kubernetes Requirements
-note	2024.05	C	Kustomize Requirement
-note	2024.05	C	Pod Changes
-note	2024.05	B	Delete espserver before the Update
-note	2024.05	B	Revised acl_transform.yaml File
-note	2024.05	B	Revised alm_transform.yaml File
-note	2024.05	B	Revised core_transform.yaml File
-note	2024.05	B	Revised ecl_transform.yaml File
-note	2024.05	B	Revised icm_transform.yaml File
-note	2024.05	B	Revised mrm_transform.yaml File
-note	2024.05	B	Revised pcpricing_transform.yaml File
-note	2024.05	B	Revised rfm_transform.yaml File
-note	2024.05	B	Revised rm_transform.yaml File
-note	2024.05	B	Revised st_transform.yaml File
-note	2024.05	B	Save espserver Resources
-note	2024.05	A	Crunchy Data seccompProfile Patch
-note	2024.05	A	New Functionality for SAS Anti-Money Laundering
-note	2024.05	A	Restore Projects After Update
-note	2024.05	A	Update CAS Servers
-note	2024.06	C	Pod Changes
-note	2024.06	B	Delete espserver before the Update
-note	2024.06	B	Revised rcm_transform.yaml File
-note	2024.06	B	Save espserver Resources
-note	2024.06	A	Restore Projects After Update
-note	2024.06	A	Update CAS Servers
-note	2024.07	C	Pod Changes
-note	2024.07	B	Delete espserver before the Update
-note	2024.07	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices
-note	2024.07	B	Revised kafka_configuration_patch.yaml File
-note	2024.07	B	SAS Workload Orchestrator Configuration File Location Change
-note	2024.07	B	Save espserver Resources
-note	2024.07	A	Restore Projects after Update
-note	2024.07	A	Update CAS Servers
-note	2024.08	C	Ingress Controller Required Configuration
-note	2024.08	C	Pod Changes
-note	2024.08	B	Delete espserver Before the Update
-note	2024.08	B	Required Ingress Controller Configuration
-note	2024.08	B	Save espserver Resources
-note	2024.08	A	Restore Projects After Update
-note	2024.08	A	Update CAS Servers
-note	2024.09	C	Changes to Kubernetes Requirements
-note	2024.09	C	Kustomize Requirement
-note	2024.09	C	Pod Changes
-note	2024.09	B	Delete espserver Before the Update
-note	2024.09	B	File Used to Identify fsGroup Has Changed
-note	2024.09	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality
-note	2024.09	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices
-note	2024.09	B	Required Ingress Controller Configuration
-note	2024.09	B	Revised acl_transform.yaml File
-note	2024.09	B	Revised alm_transform.yaml File
-note	2024.09	B	Revised core_transform.yaml File
-note	2024.09	B	Revised ecl_transform.yaml File
-note	2024.09	B	Revised icm_transform.yaml File
-note	2024.09	B	Revised kafka_configuration_patch.yaml File
-note	2024.09	B	Revised mrm_transform.yaml File
-note	2024.09	B	Revised pcpricing_transform.yaml File
-note	2024.09	B	Revised rcm_transform.yaml File
-note	2024.09	B	Revised rfm_transform.yaml File
-note	2024.09	B	Revised rm_transform.yaml File
-note	2024.09	B	Revised st_transform.yaml File
-note	2024.09	B	SAS Configurator for Open Source Requires SCC for OpenShift
-note	2024.09	B	SAS Workload Orchestrator Configuration File Location Change
-note	2024.09	B	Save espserver Resources
-note	2024.09	B	Upgrade to PostgreSQL 16
-note	2024.09	A	Guest Access
-note	2024.09	A	New Functionality for SAS Anti-Money Laundering
-note	2024.09	A	PostgreSQL 16 Post-Upgrade Processing
-note	2024.09	A	Restore Projects After Update
-note	2024.09	A	Update CAS Servers
-note	2024.10	C	Ingress Controller Required Configuration
-note	2024.10	C	Kustomize Requirement
-note	2024.10	C	Pod Changes
-note	2024.10	C	SAS Configurator for Open Source Support for Python 3.11
-note	2024.10	B	Delete espserver Before the Update
-note	2024.10	B	Required Ingress Controller Configuration
-note	2024.10	B	Revised SAS Configurator for Open Source Transformer
-note	2024.10	B	Save espserver Resources
-note	2024.10	B	Updated Configuration File
-note	2024.10	A	Guest Access
-note	2024.10	A	Restore Projects After Update
-note	2024.10	A	Update CAS Servers
-note	2024.11	C	Ingress Controller Required Configuration
-note	2024.11	C	Pod Changes
-note	2024.11	B	Change to CAS Backing Store Enablement
-note	2024.11	B	Delete espserver Before the Update
-note	2024.11	B	Ensure RabbitMQ Feature Flags Are Enabled
-note	2024.11	B	PVC Changes
-note	2024.11	B	Required Ingress Controller Configuration
-note	2024.11	B	Save espserver Resources
-note	2024.11	A	Guest Access
-note	2024.11	A	Restore Projects After Update
-note	2024.11	A	Update CAS Servers
-note	2024.12	C	Ingress Controller Required Configuration
-note	2024.12	C	OpenShift Support
-note	2024.12	C	Pod Changes
-note	2024.12	C	Time-to-Live Value for Kubernetes Jobs
-note	2024.12	B	Delete espserver Before the Update
-note	2024.12	B	Red Hat OpenShift and Root Routes
-note	2024.12	B	Required Ingress Controller Configuration
-note	2024.12	B	Save espserver Resources
-note	2024.12	A	Guest Access
-note	2024.12	A	Restore Projects After Update
-note	2024.12	A	Update CAS Servers
-note	2025.01	C	Update Procedure for SAS with SingleStore
-note	2025.01	B	Delete espserver Before the Update
-note	2025.01	B	Save espserver Resources
-note	2025.01	B	Updated Storage Class Transformer
-note	2025.01	A	Restore Projects After Update
-note	2025.01	A	Update CAS Servers
-note	2025.02	C	Calico CNI Support
-note	2025.02	C	Changes to Kubernetes Requirements
-note	2025.02	C	Ingress Requirements
-note	2025.02	C	Pod Changes
-note	2025.02	B	Delete espserver Before the Update
-note	2025.02	B	Enable Risk Cirrus Objects Features
-note	2025.02	B	SAS Allowance for Credit Loss Configuration Changes
-note	2025.02	B	SAS Asset and Liability Management Configuration Changes
-note	2025.02	B	SAS Dynamic Actuarial Modeling Configuration Changes
-note	2025.02	B	SAS Expected Credit Loss Configuration Changes
-note	2025.02	B	SAS Insurance Capital Management Configuration Changes
-note	2025.02	B	SAS Insurance Contract Valuation Foundation Configuration Changes
-note	2025.02	B	SAS Integrated Regulatory Reporting Configuration Changes
-note	2025.02	B	SAS Model Risk Management Configuration Changes
-note	2025.02	B	SAS Regulatory Capital Management Configuration Changes
-note	2025.02	B	SAS Risk Cirrus Core Configuration Changes
-note	2025.02	B	SAS Risk Factor Manager Configuration Changes
-note	2025.02	B	SAS Risk Modeling Configuration Changes
-note	2025.02	B	SAS Stress Testing Configuration Changes
-note	2025.02	B	Save espserver Resources
-note	2025.02	B	Updated Storage Class Transformer
-note	2025.02	A	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server
-note	2025.02	A	Multiple Configuration Definitions for SAML Identity Providers
-note	2025.02	A	Restore Projects After Update
-note	2025.02	A	Update CAS Servers
-note	2025.03	C	Ingress Requirements
-note	2025.03	C	SAS with SingleStore
-note	2025.03	B	Change to CAS Backing Store Enablement
-note	2025.03	B	Delete espserver Before the Update
-note	2025.03	B	Enable Risk Cirrus Objects Features
-note	2025.03	B	Ensure RabbitMQ Feature Flags Are Enabled
-note	2025.03	B	Impala ODBC Driver Client Change
-note	2025.03	B	PVC Changes
-note	2025.03	B	Red Hat OpenShift and Root Routes
-note	2025.03	B	Required Ingress Controller Configuration
-note	2025.03	B	Revised Overlay Requires Revision to Base kustomization.yaml File
-note	2025.03	B	Revised SAS Configurator for Open Source Transformer
-note	2025.03	B	SAS Allowance for Credit Loss Configuration Changes
-note	2025.03	B	SAS Asset and Liability Management Configuration Changes
-note	2025.03	B	SAS Dynamic Actuarial Modeling Configuration Changes
-note	2025.03	B	SAS Expected Credit Loss Configuration Changes
-note	2025.03	B	SAS Insurance Capital Management Configuration Changes
-note	2025.03	B	SAS Insurance Contract Valuation Foundation Configuration Changes
-note	2025.03	B	SAS Integrated Regulatory Reporting Configuration Changes
-note	2025.03	B	SAS Model Risk Management Configuration Changes
-note	2025.03	B	SAS Regulatory Capital Management Configuration Changes
-note	2025.03	B	SAS Risk Cirrus Core Configuration Changes
-note	2025.03	B	SAS Risk Factor Manager Configuration Changes
-note	2025.03	B	SAS Risk Modeling Configuration Changes
-note	2025.03	B	SAS Stress Testing Configuration Changes
-note	2025.03	B	Save espserver Resources
-note	2025.03	B	Update Configuration for SAS Servers Using Kerberos on OpenShift
-note	2025.03	B	Updated Configuration File
-note	2025.03	B	Updated Storage Class Transformer
-note	2025.03	A	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server
-note	2025.03	A	Guest Access
-note	2025.03	A	Multiple Configuration Definitions for SAML Identity Providers
-note	2025.03	A	Multiple OIDC Configurations with Same Issuer Property
-note	2025.03	A	Restore Projects After Update
-note	2025.03	A	Revise JREOPTION for Updated JDBC Data Connector
-note	2025.03	A	Update CAS Servers
-note	2025.04	C	Ingress Requirements
-note	2025.04	B	Changes for Launcher Service Transformers
-note	2025.04	B	Revised Configuration YAML File
-note	2025.04	B	Update Configuration for SAS Servers Using Kerberos on OpenShift
-note	2025.04	B	Updated Storage Class Transformer
-note	2025.04	A	Guest Access
-note	2025.04	A	Multiple Configuration Definitions for SAML Identity Providers
-note	2025.04	A	Multiple OIDC Configurations with Same Issuer Property
-note	2025.04	A	Update CAS Servers
-note	2025.05	C	Calico CNI Support
-note	2025.05	C	Ingress Requirements
-note	2025.05	C	Kubernetes Requirements
-note	2025.05	B	Updated Storage Class Transformer
-note	2025.05	A	Multiple OIDC Configurations with Same Issuer Property
-note	2025.05	A	Update CAS Servers
-note	2025.06	C	Ingress Requirements
-note	2025.06	C	Pod Changes
-note	2025.06	B	BuildKit Replaces Kaniko as Default for Container Images
-note	2025.06	B	Revised ASTORES Transformer File
-note	2025.06	B	Revised Time-Sensitive Configuration Files
-note	2025.06	B	Updated CAS Host Launch Configuration Files
-note	2025.06	B	Updated Storage Class Transformer
-note	2025.06	A	Continue to Use Kaniko for Container Images
-note	2025.06	A	Multiple OIDC Configurations with Same Issuer Property
-note	2025.06	A	Restart the Daemon Buildkit Pod
-note	2025.06	A	Update CAS Servers
-note	2025.07	C	Ingress Requirements
-note	2025.07	C	Pod Changes
-note	2025.07	B	BuildKit Replaces Kaniko as Default for Container Images
-note	2025.07	B	Revised ASTORES Transformer File
-note	2025.07	B	Revised Configuration File
-note	2025.07	B	Revised Time-Sensitive Configuration Files
-note	2025.07	A	Continue to Use Kaniko for Container Images
-note	2025.07	A	Restart the Daemon Buildkit Pod
-note	2025.07	A	Update CAS Servers
-note	2025.08	C	Ingress Requirements
-note	2025.08	C	Pod Changes
-note	2025.08	B	BuildKit Replaces Kaniko as Default for Container Images
-note	2025.08	B	JAVAOBJ Added to LOCKDOWN Default Blocked List
-note	2025.08	B	New Configuration File Format
-note	2025.08	B	Revised SAS Configurator for Open Source Transformer
-note	2025.08	B	Updated Configuration Transformer File
-note	2025.08	A	Continue to Use Kaniko for Container Images
-note	2025.08	A	Update CAS Servers
-note	2025.09	C	Calico CNI Support
-note	2025.09	C	Configuration File Revision and Reformatting
-note	2025.09	C	Ingress Requirements
-note	2025.09	C	Kubernetes Requirements
-note	2025.09	C	Pod Changes
-note	2025.09	C	Revised Configuration Files for Model Publish Service
-note	2025.09	B	Changes for Launcher Service Transformers
-note	2025.09	B	JAVAOBJ Added to LOCKDOWN Default Blocked List
-note	2025.09	B	Kaniko No Longer Available for Container Images
-note	2025.09	B	New Configuration File Format
-note	2025.09	B	Removal of Support for Kaniko
-note	2025.09	B	Remove Kaniko References
-note	2025.09	B	Revised ASTORES Transformer File
-note	2025.09	B	Revised Configuration File
-note	2025.09	B	Revised Configuration YAML File
-note	2025.09	B	Revised SAS Configurator for Open Source Transformer
-note	2025.09	B	Revised Time-Sensitive Configuration Files
-note	2025.09	B	Update Configuration for SAS Servers Using Kerberos on OpenShift
-note	2025.09	B	Updated CAS Host Launch Configuration Files
-note	2025.09	B	Updated Configuration Transformer File
-note	2025.09	B	Updated Storage Class Transformer
-note	2025.09	A	Guest Access
-note	2025.09	A	Restart the Daemon Buildkit Pod
-note	2025.09	A	Update CAS Servers
-note	2025.10	C	Pod Changes
-note	2025.10	C	Revised Configuration Files for SAS Risk Cirrus KRM Service
-note	2025.10	C	Upgraded Source Base Image
-note	2025.10	B	New Configuration File Format
-note	2025.10	B	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service
-note	2025.10	A	Update CAS Servers
-note	2025.11	C	Requirements for External Language Integration
-note	2025.11	C	Revised Configuration Files for SAS Detection Architecture
-note	2025.11	B	BuildKit Adding Default Restrictions for Sizing
-note	2025.11	B	New Configuration File Format
-note	2025.11	B	SSH Authentication with Git Requires New File
-note	2025.11	A	Update CAS Servers
-note	2025.12	C	Ingress Controller
-note	2025.12	C	New Architecture for SAS Workload Orchestrator
-note	2025.12	C	Pod Changes
-note	2025.12	B	New Architecture for SAS Workload Orchestrator
-note	2025.12	B	Revised SAS Configurator for Open Source Transformer
-note	2025.12	B	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift
-note	2025.12	A	Update CAS Servers
-note	2026.01	C	Ingress Controller
-note	2026.01	C	Pod Changes
-note	2026.01	B	Revised SAS Configurator for Open Source Transformer
-note	2026.01	A	Update CAS Servers
-note	2026.02	C	Ingress Controller
-note	2026.02	C	Kubernetes Requirements
-note	2026.02	C	Pod Change
-note	2026.02	C	Revised Configuration Files for Backup and Restore
-note	2026.02	B	New Configuration File Format for Backup and Restore
-note	2026.02	B	Revised SAS Configurator for Open Source Transformer
-note	2026.02	A	Update CAS Servers
-note	2026.03	C	Ingress Controller
-note	2026.03	C	Internal OpenSearch
-note	2026.03	C	Red Hat OpenShift Support
-note	2026.03	B	BuildKit Adding Default Restrictions for Sizing
-note	2026.03	B	New Architecture for SAS Workload Orchestrator
-note	2026.03	B	New Configuration File Format
-note	2026.03	B	New Configuration File Format for Backup and Restore
-note	2026.03	B	New PROC R Requires Revisions to Resource File
-note	2026.03	B	Reorganized Directory Structure
-note	2026.03	B	Revised SAS Configurator for Open Source Transformer
-note	2026.03	B	Revised odbc.ini File
-note	2026.03	B	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service
-note	2026.03	B	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift
-note	2026.03	B	SSH Authentication with Git Requires New File
-note	2026.03	B	Upgrade to OpenSearch 3.x
-note	2026.03	A	OpenSearch 3 Post-Upgrade Validation
-note	2026.03	A	Removal of System Table Storage for Context Records Replication
-note	2026.03	A	Update CAS Servers
-note	2026.04	C	SAS In-Database Technologies for Azure Synapse Analytics
-note	2026.04	B	Password Properties Moved to Secrets
-note	2026.04	A	Update CAS Servers
-note	2026.05	C	CAS REST API Authentication
-note	2026.05	C	Calico CNI Support
-note	2026.05	C	Ingress Controller Requirements
-note	2026.05	C	Kubernetes Requirements
-note	2026.05	C	Red Hat OpenShift Support
-note	2026.05	A	CAS REST API Authentication
-note	2026.05	A	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate
-note	2026.05	A	Update CAS Servers
-note	2026.06	C	Pod Change
-note	2026.06	C	PostgreSQL Support (External PostgreSQL Only)
-note	2026.06	B	Revised odbc.ini File
-note	2026.06	A	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server
-note	2026.06	A	Update CAS Servers
-note	2026.07	C	Pod Changes
-note	2026.07	B	Removal of Support for Process Orchestration and Its Internal Apache Airflow
-note	2026.07	B	Revised SAS Configurator for Open Source Transformer
-note	2026.07	B	Revised odbc.ini File
-note	2026.07	A	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts
-note	2026.07	A	Update CAS Servers
-note	2026.08	B	Apply and Bind New Security Context Constraint
-note	2026.08	B	Fast Execution Resource Management Infrastructure Changes
-note	2026.08	B	Revised odbc.ini File
-note	2026.08	A	Update CAS Servers
-note	2026.09	C	Ingress Controller Requirements
-note	2026.09	C	Kubernetes Requirements
-note	2026.09	C	Kustomize Requirement
-note	2026.09	C	Red Hat OpenShift Support
-note	2026.09	C	SAS Infrastructure Data Server and SAS Common Data Store
-note	2026.09	B	Amazon Web Services and FIPS
-note	2026.09	B	Apply and Bind New Security Context Constraint
-note	2026.09	B	CAS Backing Store Now the Default
-note	2026.09	B	Ensure OpenSearch Successfully Upgraded to 3.x
-note	2026.09	B	Fast Execution Resource Management Infrastructure Changes
-note	2026.09	B	Password Properties Moved to Secrets
-note	2026.09	B	Removal of Support for Process Orchestration and Its Internal Apache Airflow
-note	2026.09	B	Revised Container Security Transformer File
-note	2026.09	B	Revised SAS Configurator for Open Source Transformer
-note	2026.09	B	Revised database-transformer.yaml File
-note	2026.09	B	Revised odbc.ini File
-note	2026.09	B	Upgrade to PostgreSQL 17
-note	2026.09	A	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server
-note	2026.09	A	CAS REST API Authentication
-note	2026.09	A	OpenSearch 3 Post-Upgrade Validation
-note	2026.09	A	PostgreSQL 17 Post-Upgrade Processing
-note	2026.09	A	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts
-note	2026.09	A	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate
-note	2026.09	A	Update CAS Servers
-note	2026.10	B	Amazon Web Services and FIPS
-note	2026.10	B	CAS Backing Store Now the Default
-note	2026.10	B	Revised Container Security Transformer File
-note	2026.10	B	SAS Clinical Data Transformation Deployment Location
-note	2026.10	A	Update CAS Servers
-note	2026.11	C	Authorization Rules Are Required for Custom Applications
-note	2026.11	C	Cluster Ingress
-note	2026.11	C	Credentials Service and Kubernetes Secret Management
-note	2026.11	C	Kustomize Requirement
-note	2026.11	B	Add SAS Vault Server to an Existing SAS Viya Deployment
-note	2026.11	B	Amazon Web Services and FIPS
-note	2026.11	B	CAS Backing Store Now the Default
-note	2026.11	B	SAS Migration Management Deployed By Default
-note	2026.11	A	Update CAS Servers
+pycfg	global.pvc	1,3,10,12-46,48-62	/opt/sas/viya/home/sas-pyconfig
+pycfg	global.python_enabled	3,10,12-46,48-62	false
+pycfg	global.python_profiles	3,10,12-46,48-62	default_py
+pycfg	global.r_enabled	3,10,12-46,48-62	false
+pycfg	global.r_profiles	3,10,12-46,48-62	default_r
+page	1	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0s9qgv8glmg7en15p0518fp1odp.htm
+note	L:2022.09	B	CAS Configuration Change	1	
+note	L:2022.09	B	Changes for cert-manager in kustomization.yaml	1	
+note	L:2022.09	B	Changes to Cross-Origin Resource Sharing Configuration	1	
+note	L:2022.09	B	Configuration File Changes	1	SAS Event Stream Processing
+note	L:2022.09	B	Configure Internal Instances of PostgreSQL	1	
+note	L:2022.09	B	Connect Workload Class Changes	1	
+note	L:2022.09	B	Default Certificate Generator Change	1	
+note	L:2022.09	B	Delete espserver before the Update	1	SAS Event Stream Processing
+note	L:2022.09	B	Directory Name Change	1	SAS Event Stream Processing
+note	L:2022.09	B	Kubernetes Server-Side Apply	1	
+note	L:2022.09	B	Reduce Required Memory for SAS Conversation Designer	1	SAS Visual Analytics
+note	L:2022.09	B	Removal: $deploy/sas-bases/overlays/network/ingress Directory	1	
+note	L:2022.09	B	Remove Redis Objects	1	
+note	L:2022.09	B	Replace YAML File for SAS Configurator for Open Source	1	
+note	L:2022.09	B	SAS Configurator for Open Source Upgrade	1	
+note	L:2022.09	B	Same-Site Transformer Change	1	
+note	L:2022.09	B	Scale Down Consul Before Update	1	
+note	L:2022.09	B	Update the SAS Viya Platform Deployment Operator	1	
+note	L:2022.09	B	Updates to cachelocator and cacheserver Services	1	
+note	L:2022.09	A	Required PostgreSQL Configuration	1	
+note	L:2022.09	A	Update CAS Servers	1	
+note	L:2022.09	A	Verify pgBackRest Backup Schedule	1	
+page	2	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p037pcslhq3t24n16zv2awogpz5r.htm
+note	S:2022.09	B	CAS Configuration Change	2	
+note	S:2022.09	B	Delete espserver before the Update	2	SAS Event Stream Processing
+note	S:2022.09	B	Remove Redis Objects	2	
+note	S:2022.09	B	Updates to cachelocator and cacheserver Services	2	
+note	S:2022.09	A	Update CAS Servers	2	
+page	3	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1bpcvd3sr8au8n1w9ypcvu31taj.htm
+note	S:2022.10	B	CAS Configuration Change	3	
+note	S:2022.10	B	CAS and seccomp Mode Changes	3	
+note	S:2022.10	B	Changes in GID and UID Management for Identities Microservice	3	
+note	S:2022.10	B	Configuration File Changes	3	SAS Event Stream Processing
+note	S:2022.10	B	Delete espserver before the Update	3	SAS Event Stream Processing
+note	S:2022.10	B	General Update Considerations	3	
+note	S:2022.10	B	Remove Redis Objects	3	
+note	S:2022.10	B	SAS Configurator for Open Source Upgrade	3	
+note	S:2022.10	B	Support for Updates to Red Hat OpenShift Deployments with Crunchy Data 4	3	
+note	S:2022.10	B	Update the mirror.yaml File	3	
+note	S:2022.10	B	Update to Crunchy Data 5 for External Instances of PostgreSQL	3	
+note	S:2022.10	B	Update to Crunchy Data 5 for Internal Instances of PostgreSQL	3	
+note	S:2022.10	B	Updates to cachelocator and cacheserver Services	3	
+note	S:2022.10	A	Finish Upgrading Crunchy Data	3	
+note	S:2022.10	A	Update CAS Servers	3	
+page	4	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1xhoh4k7qcxgen15hzb3qnah5lc.htm
+note	S:2022.11	B	Add CDS PostgreSQL to SAS Dynamic Actuarial Modeling	4	SAS Dynamic Actuarial Modeling
+note	S:2022.11	B	Add CDS PostgreSQL to SAS Model Risk Management	4	SAS Model Risk Management
+note	S:2022.11	B	Delete espserver before the Update	4	SAS Event Stream Processing
+note	S:2022.11	B	Required PersistentVolumeClaim with RWX Permissions	4	SAS Event Stream Processing
+note	S:2022.11	B	SAS Configurator for Open Source Configuration Change	4	
+note	S:2022.11	A	Remove cachelocator and cacheserver PVCs	4	
+note	S:2022.11	A	Update CAS Servers	4	
+page	5	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1cwl9kpqjx1pdn1mj400s74dn3w.htm
+note	S:2022.12	B	Delete espserver before the Update	5	SAS Event Stream Processing
+note	S:2022.12	B	Required PersistentVolumeClaim with RWX Permissions	5	SAS Event Stream Processing
+note	S:2022.12	B	Update Warning	5	SAS Inventory Optimization
+note	S:2022.12	A	Remove cachelocator and cacheserver PVCs	5	
+note	S:2022.12	A	Update CAS Servers	5	
+page	6	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1rinfbfb1ptmtn14vv0cyfsdgzh.htm
+note	S:2023.01	B	Add CDS PostgreSQL to SAS Risk Engine	6	SAS Risk Engine
+note	S:2023.01	B	Delete espserver before the Update	6	SAS Event Stream Processing
+note	S:2023.01	B	Delete sas-risk-samples Job	6	SAS Risk Engine
+note	S:2023.01	B	Required PersistentVolumeClaim with RWX Permissions	6	SAS Event Stream Processing
+note	S:2023.01	A	Remove cachelocator and cacheserver PVCs	6	
+note	S:2023.01	A	Update CAS Servers	6	
+page	7	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0wdkggww6pvi5n1lqk0gvonz0au.htm
+note	S:2023.02	B	Delete espserver before the Update	7	SAS Event Stream Processing
+note	S:2023.02	B	Modified change-viya-volume-storage-class.yaml File	7	
+note	S:2023.02	A	Update CAS Servers	7	
+page	8	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p08yj05sip48brn1l0wmqv434vs3.htm
+note	L:2023.03	B	Add CDS PostgreSQL to SAS Dynamic Actuarial Modeling	8	SAS Dynamic Actuarial Modeling
+note	L:2023.03	B	Add CDS PostgreSQL to SAS Model Risk Management	8	SAS Model Risk Management
+note	L:2023.03	B	Add CDS PostgreSQL to SAS Risk Engine	8	SAS Risk Engine
+note	L:2023.03	B	CAS and seccomp Mode Changes	8	
+note	L:2023.03	B	Changes in GID and UID Management for Identities Microservice	8	
+note	L:2023.03	B	Configuration File Changes	8	SAS Event Stream Processing
+note	L:2023.03	B	Delete espserver before the Update	8	SAS Event Stream Processing
+note	L:2023.03	B	Delete sas-risk-samples Job	8	SAS Risk Engine
+note	L:2023.03	B	Modified change-viya-volume-storage-class.yaml File	8	
+note	L:2023.03	B	Required PersistentVolumeClaim with RWX Permissions	8	SAS Event Stream Processing
+note	L:2023.03	B	SAS Configurator for Open Source Configuration Change	8	
+note	L:2023.03	B	SAS Viya Platform Deployment Operator Requires an Update	8	
+note	L:2023.03	B	Update Transformer File	8	SAS Model Risk Management
+note	L:2023.03	B	Update Warning	8	SAS Inventory Optimization
+note	L:2023.03	B	Update the mirror.yaml File	8	
+note	L:2023.03	B	Update to Crunchy Data 5 for External Instances of PostgreSQL	8	
+note	L:2023.03	B	Update to Crunchy Data 5 for Internal Instances of PostgreSQL	8	
+note	L:2023.03	B	Updates to cachelocator and cacheserver Services	8	
+note	L:2023.03	A	Finish Upgrading Crunchy Data	8	
+note	L:2023.03	A	Remove cachelocator and cacheserver PVCs	8	
+note	L:2023.03	A	Update CAS Servers	8	
+page	9	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0elvstbf8arzan1oxlc5ohjjgpv.htm
+note	S:2023.03	B	Delete espserver before the Update	9	SAS Event Stream Processing
+note	S:2023.03	B	Modified change-viya-volume-storage-class.yaml File	9	
+note	S:2023.03	B	Revised SAS Configurator for Open Source Transformer	9	
+note	S:2023.03	B	SAS Viya Platform Deployment Operator Requires an Update	9	
+note	S:2023.03	B	Update Transformer File	9	SAS Model Risk Management
+note	S:2023.03	A	Update CAS Servers	9	
+page	10	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1i17wwecdrgoan1r6audxmyfvnz.htm
+note	S:2023.04	B	Avoid Updating to Version 2023.04	10	SAS Business Orchestration Services
+note	S:2023.04	B	Delete espserver before the Update	10	SAS Event Stream Processing
+note	S:2023.04	B	Modified change-viya-volume-storage-class.yaml File	10	
+note	S:2023.04	B	Revised SAS Configurator for Open Source Transformer	10	
+note	S:2023.04	B	Update Transformer File	10	SAS Dynamic Actuarial Modeling
+note	S:2023.04	A	Update CAS Servers	10	
+page	11	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0mwnssb0tgj28n1bszxqu8bj9bs.htm
+note	S:2023.05	B	Delete espserver before the Update	11	SAS Event Stream Processing
+note	S:2023.05	B	Revised SAS Configurator for Open Source Transformer	11	
+note	S:2023.05	A	Update CAS Servers	11	
+page	12	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0prqw22699a5fn1pp4480481kxu.htm
+note	S:2023.06	B	Delete espserver before the Update	12	SAS Event Stream Processing
+note	S:2023.06	B	Revised SAS Configurator for Open Source Transformer	12	
+note	S:2023.06	B	Update Transformer File	12	SAS Risk Modeling
+note	S:2023.06	A	Update CAS Servers	12	
+page	13	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p17zd82o4ub0mfn1vfvcs3rf8yhe.htm
+note	S:2023.07	B	Delete espserver before the Update	13	SAS Event Stream Processing
+note	S:2023.07	B	Revised SAS Configurator for Open Source Transformer	13	
+note	S:2023.07	B	SAS Risk Modeling Requires a Git Repository	13	SAS Risk Modeling
+note	S:2023.07	A	Update CAS Servers	13	
+page	14	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n13cw11gt5f349n1t3bjbj12srgy.htm
+note	S:2023.08	B	Delete espserver before the Update	14	SAS Event Stream Processing
+note	S:2023.08	B	Revised SAS Configurator for Open Source Transformer	14	
+note	S:2023.08	B	SAS Risk Modeling Requires a Git Repository	14	SAS Risk Modeling
+note	S:2023.08	B	SAS Workload Orchestrator Included in Deployment by Default	14	
+note	S:2023.08	A	Update CAS Servers	14	
+page	15	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0hv4ql31kgcpkn1cgpnlndzw13c.htm
+note	S:2023.09	B	Configuration for Workflow Service Tasks	15	SAS Risk Modeling
+note	S:2023.09	B	Configure qpStartupOptions for SAS Environment Manager	15	SAS Intelligent Planning
+note	S:2023.09	B	Delete espserver before the Update	15	SAS Event Stream Processing
+note	S:2023.09	B	SAS Risk Modeling Requires a Git Repository	15	SAS Risk Modeling
+note	S:2023.09	A	Crunchy Data seccompProfile Patch	15	
+note	S:2023.09	A	Update CAS Servers	15	
+page	16	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n158v89z3iwd0sn1jrnigy1wy0h5.htm
+note	L:2023.10	B	Configuration for Workflow Service Tasks	16	SAS Risk Modeling
+note	L:2023.10	B	Configure qpStartupOptions for SAS Environment Manager	16	SAS Intelligent Planning
+note	L:2023.10	B	Delete espserver before the Update	16	SAS Event Stream Processing
+note	L:2023.10	B	Modified change-viya-volume-storage-class.yaml File	16	
+note	L:2023.10	B	New File Required for OpenShift Container Registry	16	
+note	L:2023.10	B	Remove Transformer from kustomization yaml File	16	SAS Conversation Designer
+note	L:2023.10	B	Revised SAS Configurator for Open Source Transformer	16	
+note	L:2023.10	B	SAS Risk Modeling Requires a Git Repository	16	SAS Risk Modeling
+note	L:2023.10	B	SAS Workload Orchestrator Included in Deployment by Default	16	
+note	L:2023.10	B	Update Transformer File	16	SAS Dynamic Actuarial Modeling
+note	L:2023.10	B	Update Transformer File	16	SAS Risk Modeling
+note	L:2023.10	B	Updated Security Resource File	16	
+note	L:2023.10	A	Crunchy Data seccompProfile Patch	16	
+note	L:2023.10	A	Delete Crunchy Data Operator Upgrade Deployment	16	
+note	L:2023.10	A	Update CAS Servers	16	
+page	17	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0y0ksklvfe6adn1lttmxzuuf9v4.htm
+note	S:2023.10	B	Configuration for Workflow Service Tasks	17	SAS Risk Modeling
+note	S:2023.10	B	Configure qpStartupOptions for SAS Environment Manager	17	SAS Intelligent Planning
+note	S:2023.10	B	Delete espserver before the Update	17	SAS Event Stream Processing
+note	S:2023.10	B	New File Required for OpenShift Container Registry	17	
+note	S:2023.10	B	Remove Transformer from kustomization yaml File	17	SAS Conversation Designer
+note	S:2023.10	B	SAS Risk Modeling Requires a Git Repository	17	SAS Risk Modeling
+note	S:2023.10	B	SAS Workload Orchestrator Included in Deployment by Default	17	
+note	S:2023.10	B	Updated Security Resource File	17	
+note	S:2023.10	A	Crunchy Data seccompProfile Patch	17	
+note	S:2023.10	A	Delete Crunchy Data Operator Upgrade Deployment	17	
+note	S:2023.10	A	Update CAS Servers	17	
+page	18	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0p3iqigrhaxxsn1b53t2el1644o.htm
+note	S:2023.11	B	Configure qpStartupOptions for SAS Environment Manager	18	SAS Intelligent Planning
+note	S:2023.11	B	Delete espserver before the Update	18	SAS Event Stream Processing
+note	S:2023.11	B	Remove Transformer from kustomization yaml File	18	SAS Conversation Designer
+note	S:2023.11	A	Crunchy Data seccompProfile Patch	18	
+note	S:2023.11	A	Delete Crunchy Data Operator Upgrade Deployment	18	
+note	S:2023.11	A	Update CAS Servers	18	
+page	19	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1az3zxkt6d9k7n1lj6tfqxxn030.htm
+note	S:2023.12	B	Change to SingleStore Cluster Definition	19	SAS Viya with SingleStore
+note	S:2023.12	B	Delete espserver before the Update	19	SAS Event Stream Processing
+note	S:2023.12	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	19	
+note	S:2023.12	A	Crunchy Data seccompProfile Patch	19	
+note	S:2023.12	A	Update CAS Servers	19	
+page	20	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0tzqlzh3q4g0mn0zbt0i1pi1ppy.htm
+note	S:2024.01	B	Delete espserver before the Update	20	SAS Event Stream Processing
+note	S:2024.01	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	20	
+note	S:2024.01	A	Crunchy Data seccompProfile Patch	20	
+note	S:2024.01	A	Update CAS Servers	20	
+page	21	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0beupq5frcg75n10aqnw45fx1ix.htm
+note	S:2024.02	B	Changes to Client Requirements	21	SAS/ACCESS Interface to MongoDB
+note	S:2024.02	B	Changes to Client Requirements	21	SAS/ACCESS Interface to MySQL
+note	S:2024.02	B	Delete espserver before the Update	21	SAS Event Stream Processing
+note	S:2024.02	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	21	
+note	S:2024.02	B	Scale Down Pods Before Update	21	Analytics Resources
+note	S:2024.02	A	Crunchy Data seccompProfile Patch	21	
+note	S:2024.02	A	Remove Row-Level Bypass Privileges	21	SAS Anti-Money Laundering
+note	S:2024.02	A	Scale Up Pods After Update	21	Analytics Resources
+note	S:2024.02	A	Update CAS Servers	21	
+page	22	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0keb80ccpbf0nn1chekeju7qyxu.htm
+note	L:2024.03	B	Change to SingleStore Cluster Definition	22	SAS Viya with SingleStore
+note	L:2024.03	B	Changes to Client Requirements	22	SAS/ACCESS Interface to MongoDB
+note	L:2024.03	B	Changes to Client Requirements	22	SAS/ACCESS Interface to MySQL
+note	L:2024.03	B	Configure qpStartupOptions for SAS Environment Manager	22	SAS Intelligent Planning
+note	L:2024.03	B	Delete espserver before the Update	22	SAS Event Stream Processing
+note	L:2024.03	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	22	
+note	L:2024.03	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices	22	OpenSearch
+note	L:2024.03	B	Remove Transformer from kustomization yaml File	22	SAS Conversation Designer
+note	L:2024.03	B	Required Ingress Controller Configuration	22	
+note	L:2024.03	B	Required Transformer for SAS Event Stream Manager	22	SAS Event Stream Processing
+note	L:2024.03	B	Required Transformer for SAS Event Stream Processing Studio	22	SAS Event Stream Processing
+note	L:2024.03	B	Save espserver Resources	22	SAS Event Stream Processing
+note	L:2024.03	B	Scale Down Pods Before Update	22	Analytics Resources
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Allowance for Credit Loss
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Climate Risk Stress Testing
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Credit Risk Stress Testing
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Expected Credit Loss
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Insurance Capital Management
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Insurance Contract Valuation Foundation
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Regulatory Capital Management
+note	L:2024.03	B	Support for Apache Airflow	22	SAS Stress Testing
+note	L:2024.03	A	Crunchy Data seccompProfile Patch	22	
+note	L:2024.03	A	Delete Crunchy Data Operator Upgrade Deployment	22	
+note	L:2024.03	A	Remove Row-Level Bypass Privileges	22	SAS Anti-Money Laundering
+note	L:2024.03	A	Restore Projects After Update	22	SAS Event Stream Processing
+note	L:2024.03	A	Scale Up Pods After Update	22	Analytics Resources
+note	L:2024.03	A	Update CAS Servers	22	
+page	23	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n12fokgbk6zrm5n1bxll2qjuj9io.htm
+note	S:2024.03	B	Delete espserver before the Update	23	SAS Event Stream Processing
+note	S:2024.03	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	23	
+note	S:2024.03	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices	23	OpenSearch
+note	S:2024.03	B	Required Transformer for SAS Event Stream Manager	23	SAS Event Stream Processing
+note	S:2024.03	B	Required Transformer for SAS Event Stream Processing Studio	23	SAS Event Stream Processing
+note	S:2024.03	B	Save espserver Resources	23	SAS Event Stream Processing
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Allowance for Credit Loss
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Climate Risk Stress Testing
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Credit Risk Stress Testing
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Expected Credit Loss
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Insurance Capital Management
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Insurance Contract Valuation Foundation
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Regulatory Capital Management
+note	S:2024.03	B	Support for Apache Airflow	23	SAS Stress Testing
+note	S:2024.03	A	Crunchy Data seccompProfile Patch	23	
+note	S:2024.03	A	Restore Projects After Update	23	SAS Event Stream Processing
+note	S:2024.03	A	Update CAS Servers	23	
+page	24	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p1ueztugy8qn4mn1l4xs4ct48h1v.htm
+note	S:2024.04	C	Pods Removed	24	
+page	25	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0gu4cr4rn94icn17hhd99vkceo7.htm
+note	S:2024.04	B	Delete espserver before the Update	25	SAS Event Stream Processing
+note	S:2024.04	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	25	
+note	S:2024.04	B	SAS Configurator for Open Source Requires SCC for OpenShift	25	
+note	S:2024.04	B	Save espserver Resources	25	SAS Event Stream Processing
+note	S:2024.04	A	Crunchy Data seccompProfile Patch	25	
+note	S:2024.04	A	Restore Projects After Update	25	SAS Event Stream Processing
+note	S:2024.04	A	Update CAS Servers	25	
+page	26	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n086hql7a2vek7n1p22vg601lvbp.htm
+note	S:2024.05	C	Kubernetes Requirements	26	
+note	S:2024.05	C	Kustomize Requirement	26	
+note	S:2024.05	C	Pod Changes	26	
+page	27	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0130a8a5dvxcwn1sjdq8bq0vwel.htm
+note	S:2024.05	B	Delete espserver before the Update	27	SAS Event Stream Processing
+note	S:2024.05	B	Revised acl_transform.yaml File	27	SAS Allowance for Credit Loss
+note	S:2024.05	B	Revised alm_transform.yaml File	27	SAS Asset and Liability Management
+note	S:2024.05	B	Revised core_transform.yaml File	27	SAS Risk Cirrus Core
+note	S:2024.05	B	Revised ecl_transform.yaml File	27	SAS Expected Credit Loss
+note	S:2024.05	B	Revised icm_transform.yaml File	27	SAS Insurance Capital Management
+note	S:2024.05	B	Revised mrm_transform.yaml File	27	SAS Model Risk Management
+note	S:2024.05	B	Revised pcpricing_transform.yaml File	27	SAS Dynamic Actuarial Modeling
+note	S:2024.05	B	Revised rfm_transform.yaml File	27	SAS Risk Factor Manager
+note	S:2024.05	B	Revised rm_transform.yaml File	27	SAS Risk Modeling
+note	S:2024.05	B	Revised st_transform.yaml File	27	SAS Stress Testing
+note	S:2024.05	B	Save espserver Resources	27	SAS Event Stream Processing
+note	S:2024.05	A	Crunchy Data seccompProfile Patch	27	
+note	S:2024.05	A	New Functionality for SAS Anti-Money Laundering	27	SAS Anti-Money Laundering
+note	S:2024.05	A	Restore Projects After Update	27	SAS Event Stream Processing
+note	S:2024.05	A	Update CAS Servers	27	
+page	28	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1tqn5kcxujkubn19eqfx2sgbjn9.htm
+note	S:2024.06	C	Pod Changes	28	
+page	29	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1ufex4k7ynd1vn1outicael6jh4.htm
+note	S:2024.06	B	Delete espserver before the Update	29	SAS Event Stream Processing
+note	S:2024.06	B	Revised rcm_transform.yaml File	29	SAS Regulatory Capital Management
+note	S:2024.06	B	Save espserver Resources	29	SAS Event Stream Processing
+note	S:2024.06	A	Restore Projects After Update	29	SAS Event Stream Processing
+note	S:2024.06	A	Update CAS Servers	29	
+page	30	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1dj5kwjgy18l4n1wz877r9t9rru.htm
+note	S:2024.07	C	Pod Changes	30	
+page	31	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1dehuz8qch9m1n1627r0jbnmc8l.htm
+note	S:2024.07	B	Delete espserver before the Update	31	SAS Event Stream Processing
+note	S:2024.07	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices	31	OpenSearch
+note	S:2024.07	B	Revised kafka_configuration_patch.yaml File	31	SAS RFC Solution Configuration
+note	S:2024.07	B	SAS Workload Orchestrator Configuration File Location Change	31	
+note	S:2024.07	B	Save espserver Resources	31	SAS Event Stream Processing
+note	S:2024.07	A	Restore Projects after Update	31	SAS Event Stream Processing
+note	S:2024.07	A	Update CAS Servers	31	
+page	32	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1wmt29ijnc8nyn18b8ri48ucafb.htm
+note	S:2024.08	C	Ingress Controller Required Configuration	32	
+note	S:2024.08	C	Pod Changes	32	
+page	33	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p08v0nmsixrozhn1lz6q9op4wzzg.htm
+note	S:2024.08	B	Delete espserver Before the Update	33	SAS Event Stream Processing
+note	S:2024.08	B	Required Ingress Controller Configuration	33	
+note	S:2024.08	B	Save espserver Resources	33	SAS Event Stream Processing
+note	S:2024.08	A	Restore Projects After Update	33	SAS Event Stream Processing
+note	S:2024.08	A	Update CAS Servers	33	
+page	34	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1s87rn4lff99wn16hodkkloq4zl.htm
+note	L:2024.09	C	Ingress Controller	34	
+note	L:2024.09	C	Pods Removed or Merged Into Other Pods	34	
+page	35	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1dsbvuxydozedn1uq9m1inbhbyk.htm
+note	L:2024.09	B	Delete espserver Before the Update	35	SAS Event Stream Processing
+note	L:2024.09	B	File Used to Identify fsGroup Has Changed	35	
+note	L:2024.09	B	Job Definition Rule Change Affects Group-Managed Service Account Functionality	35	
+note	L:2024.09	B	OpenSearch Adds Configurable Parameters for Retaining Audit Log Indices	35	OpenSearch
+note	L:2024.09	B	Required Ingress Controller Configuration	35	
+note	L:2024.09	B	Revised acl_transform.yaml File	35	SAS Allowance for Credit Loss
+note	L:2024.09	B	Revised alm_transform.yaml File	35	SAS Asset and Liability Management
+note	L:2024.09	B	Revised core_transform.yaml File	35	SAS Risk Cirrus Core
+note	L:2024.09	B	Revised ecl_transform.yaml File	35	SAS Expected Credit Loss
+note	L:2024.09	B	Revised icm_transform.yaml File	35	SAS Insurance Capital Management
+note	L:2024.09	B	Revised kafka_configuration_patch.yaml File	35	SAS RFC Solution Configuration
+note	L:2024.09	B	Revised mrm_transform.yaml File	35	SAS Model Risk Management
+note	L:2024.09	B	Revised pcpricing_transform.yaml File	35	SAS Dynamic Actuarial Modeling
+note	L:2024.09	B	Revised rcm_transform.yaml File	35	SAS Regulatory Capital Management
+note	L:2024.09	B	Revised rfm_transform.yaml File	35	SAS Risk Factor Manager
+note	L:2024.09	B	Revised rm_transform.yaml File	35	SAS Risk Modeling
+note	L:2024.09	B	Revised st_transform.yaml File	35	SAS Stress Testing
+note	L:2024.09	B	SAS Configurator for Open Source Requires SCC for OpenShift	35	
+note	L:2024.09	B	SAS Workload Orchestrator Configuration File Location Change	35	
+note	L:2024.09	B	Save espserver Resources	35	SAS Event Stream Processing
+note	L:2024.09	B	Upgrade to PostgreSQL 16	35	
+note	L:2024.09	A	Guest Access	35	
+note	L:2024.09	A	New Functionality for SAS Anti-Money Laundering	35	SAS Anti-Money Laundering
+note	L:2024.09	A	PostgreSQL 16 Post-Upgrade Processing	35	
+note	L:2024.09	A	Restore Projects After Update	35	SAS Event Stream Processing
+note	L:2024.09	A	Update CAS Servers	35	
+page	36	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1xr86jbo95ypon1uqxec2appo90.htm
+note	S:2024.09	C	Changes to Kubernetes Requirements	36	
+note	S:2024.09	C	Kustomize Requirement	36	
+note	S:2024.09	C	Pod Changes	36	
+page	37	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1991473o0i7krn1o4r3mw7116f7.htm
+note	S:2024.09	B	Delete espserver Before the Update	37	SAS Event Stream Processing
+note	S:2024.09	B	File Used to Identify fsGroup Has Changed	37	
+note	S:2024.09	B	Required Ingress Controller Configuration	37	
+note	S:2024.09	B	Save espserver Resources	37	SAS Event Stream Processing
+note	S:2024.09	B	Upgrade to PostgreSQL 16	37	
+note	S:2024.09	A	Guest Access	37	
+note	S:2024.09	A	PostgreSQL 16 Post-Upgrade Processing	37	
+note	S:2024.09	A	Restore Projects After Update	37	SAS Event Stream Processing
+note	S:2024.09	A	Update CAS Servers	37	
+page	38	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1tzlvad54t1ljn1o64338oytbbz.htm
+note	S:2024.10	C	Ingress Controller Required Configuration	38	
+note	S:2024.10	C	Kustomize Requirement	38	
+note	S:2024.10	C	Pod Changes	38	
+note	S:2024.10	C	SAS Configurator for Open Source Support for Python 3.11	38	
+page	39	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n03w0go05stc1pn17a5jf0vwcxcn.htm
+note	S:2024.10	B	Delete espserver Before the Update	39	SAS Event Stream Processing
+note	S:2024.10	B	Required Ingress Controller Configuration	39	
+note	S:2024.10	B	Revised SAS Configurator for Open Source Transformer	39	
+note	S:2024.10	B	Save espserver Resources	39	SAS Event Stream Processing
+note	S:2024.10	B	Updated Configuration File	39	SAS Risk Cirrus Core
+note	S:2024.10	A	Guest Access	39	
+note	S:2024.10	A	Restore Projects After Update	39	SAS Event Stream Processing
+note	S:2024.10	A	Update CAS Servers	39	
+page	40	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0bd4xfi2zdeksn0zccdcngxb80r.htm
+note	S:2024.11	C	Ingress Controller Required Configuration	40	
+note	S:2024.11	C	Pod Changes	40	
+page	41	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0sz0l51fukxgcn10riky5so5r4i.htm
+note	S:2024.11	B	Change to CAS Backing Store Enablement	41	
+note	S:2024.11	B	Delete espserver Before the Update	41	SAS Event Stream Processing
+note	S:2024.11	B	Ensure RabbitMQ Feature Flags Are Enabled	41	
+note	S:2024.11	B	PVC Changes	41	SAS Event Stream Processing
+note	S:2024.11	B	Required Ingress Controller Configuration	41	
+note	S:2024.11	B	Save espserver Resources	41	SAS Event Stream Processing
+note	S:2024.11	A	Guest Access	41	
+note	S:2024.11	A	Restore Projects After Update	41	SAS Event Stream Processing
+note	S:2024.11	A	Update CAS Servers	41	
+page	42	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n01z2krhqbfxz3n1d5mu16afu08k.htm
+note	S:2024.12	C	Ingress Controller Required Configuration	42	
+note	S:2024.12	C	OpenShift Support	42	
+note	S:2024.12	C	Pod Changes	42	
+note	S:2024.12	C	Time-to-Live Value for Kubernetes Jobs	42	
+page	43	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0rpmay1wld9lxn1pwhviaawibzl.htm
+note	S:2024.12	B	Delete espserver Before the Update	43	SAS Event Stream Processing
+note	S:2024.12	B	Red Hat OpenShift and Root Routes	43	
+note	S:2024.12	B	Required Ingress Controller Configuration	43	
+note	S:2024.12	B	Save espserver Resources	43	SAS Event Stream Processing
+note	S:2024.12	A	Guest Access	43	
+note	S:2024.12	A	Restore Projects After Update	43	SAS Event Stream Processing
+note	S:2024.12	A	Update CAS Servers	43	
+page	44	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p1mvr8eknmb6dln1uh1ls6mol705.htm
+note	S:2025.01	C	Update Procedure for SAS with SingleStore	44	
+page	45	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p09zvhida2twzzn1hfilg9ampehu.htm
+note	S:2025.01	B	Delete espserver Before the Update	45	SAS Event Stream Processing
+note	S:2025.01	B	Save espserver Resources	45	SAS Event Stream Processing
+note	S:2025.01	B	Updated Storage Class Transformer	45	
+note	S:2025.01	A	Restore Projects After Update	45	SAS Event Stream Processing
+note	S:2025.01	A	Update CAS Servers	45	
+page	46	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0whnek473peyqn1x6qjeiqh232z.htm
+note	S:2025.02	C	Calico CNI Support	46	
+note	S:2025.02	C	Changes to Kubernetes Requirements	46	
+note	S:2025.02	C	Ingress Requirements	46	
+note	S:2025.02	C	Pod Changes	46	
+page	47	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0vdkl2t8lz8con12r0osyib1tv0.htm
+note	S:2025.02	B	Delete espserver Before the Update	47	SAS Event Stream Processing
+note	S:2025.02	B	Enable Risk Cirrus Objects Features	47	SAS Risk Offerings
+note	S:2025.02	B	SAS Allowance for Credit Loss Configuration Changes	47	SAS Allowance for Credit Loss
+note	S:2025.02	B	SAS Asset and Liability Management Configuration Changes	47	SAS Asset and Liability Management
+note	S:2025.02	B	SAS Dynamic Actuarial Modeling Configuration Changes	47	SAS Dynamic Actuarial Modeling
+note	S:2025.02	B	SAS Expected Credit Loss Configuration Changes	47	SAS Expected Credit Loss
+note	S:2025.02	B	SAS Insurance Capital Management Configuration Changes	47	SAS Insurance Capital Management
+note	S:2025.02	B	SAS Insurance Contract Valuation Foundation Configuration Changes	47	SAS Insurance Contract Valuation Foundation
+note	S:2025.02	B	SAS Integrated Regulatory Reporting Configuration Changes	47	SAS Integrated Regulatory Reporting
+note	S:2025.02	B	SAS Model Risk Management Configuration Changes	47	SAS Model Risk Management
+note	S:2025.02	B	SAS Regulatory Capital Management Configuration Changes	47	SAS Regulatory Capital Management
+note	S:2025.02	B	SAS Risk Cirrus Core Configuration Changes	47	SAS Risk Cirrus Core
+note	S:2025.02	B	SAS Risk Factor Manager Configuration Changes	47	SAS Risk Factor Manager
+note	S:2025.02	B	SAS Risk Modeling Configuration Changes	47	SAS Risk Modeling
+note	S:2025.02	B	SAS Stress Testing Configuration Changes	47	SAS Stress Testing
+note	S:2025.02	B	Save espserver Resources	47	SAS Event Stream Processing
+note	S:2025.02	B	Updated Storage Class Transformer	47	
+note	S:2025.02	A	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server	47	
+note	S:2025.02	A	Multiple Configuration Definitions for SAML Identity Providers	47	
+note	S:2025.02	A	Restore Projects After Update	47	SAS Event Stream Processing
+note	S:2025.02	A	Update CAS Servers	47	
+page	48	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p15mdx7we3dm4on1eu5yi0r630b2.htm
+note	L:2025.03	C	Ingress Controller	48	
+note	L:2025.03	C	Pod Changes	48	
+note	L:2025.03	C	Time-to-Live Value for Kubernetes Jobs	48	
+note	L:2025.03	C	Update Procedure for SAS SpeedyStore	48	
+page	49	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0n5wok7sqj0g3n1csdpy0ryph43.htm
+note	L:2025.03	B	Change to CAS Backing Store Enablement	49	
+note	L:2025.03	B	Delete espserver Before the Update	49	SAS Event Stream Processing
+note	L:2025.03	B	Enable Risk Cirrus Objects Features	49	SAS Risk Offerings
+note	L:2025.03	B	Ensure RabbitMQ Feature Flags Are Enabled	49	
+note	L:2025.03	B	Impala ODBC Driver Client Change	49	SAS/ACCESS to Impala
+note	L:2025.03	B	PVC Changes	49	SAS Event Stream Processing
+note	L:2025.03	B	Red Hat OpenShift and Root Routes	49	
+note	L:2025.03	B	Required Ingress Controller Configuration	49	
+note	L:2025.03	B	Revised Overlay Requires Revision to Base kustomization.yaml File	49	SAS Model Repository Service
+note	L:2025.03	B	Revised SAS Configurator for Open Source Transformer	49	
+note	L:2025.03	B	SAS Allowance for Credit Loss Configuration Changes	49	SAS Allowance for Credit Loss
+note	L:2025.03	B	SAS Asset and Liability Management Configuration Changes	49	SAS Asset and Liability Management
+note	L:2025.03	B	SAS Dynamic Actuarial Modeling Configuration Changes	49	SAS Dynamic Actuarial Modeling
+note	L:2025.03	B	SAS Expected Credit Loss Configuration Changes	49	SAS Expected Credit Loss
+note	L:2025.03	B	SAS Insurance Capital Management Configuration Changes	49	SAS Insurance Capital Management
+note	L:2025.03	B	SAS Insurance Contract Valuation Foundation Configuration Changes	49	SAS Insurance Contract Valuation Foundation
+note	L:2025.03	B	SAS Integrated Regulatory Reporting Configuration Changes	49	SAS Integrated Regulatory Reporting
+note	L:2025.03	B	SAS Model Risk Management Configuration Changes	49	SAS Model Risk Management
+note	L:2025.03	B	SAS Regulatory Capital Management Configuration Changes	49	SAS Regulatory Capital Management
+note	L:2025.03	B	SAS Risk Cirrus Core Configuration Changes	49	SAS Risk Cirrus Core
+note	L:2025.03	B	SAS Risk Factor Manager Configuration Changes	49	SAS Risk Factor Manager
+note	L:2025.03	B	SAS Risk Modeling Configuration Changes	49	SAS Risk Modeling
+note	L:2025.03	B	SAS Stress Testing Configuration Changes	49	SAS Stress Testing
+note	L:2025.03	B	Save espserver Resources	49	SAS Event Stream Processing
+note	L:2025.03	B	Update Configuration for SAS Servers Using Kerberos on OpenShift	49	
+note	L:2025.03	B	Updated Configuration File	49	SAS Risk Cirrus Core
+note	L:2025.03	B	Updated Storage Class Transformer	49	
+note	L:2025.03	A	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server	49	
+note	L:2025.03	A	Guest Access	49	
+note	L:2025.03	A	Multiple Configuration Definitions for SAML Identity Providers	49	
+note	L:2025.03	A	Multiple OIDC Configurations with Same Issuer Property	49	
+note	L:2025.03	A	Restore Projects After Update	49	SAS Event Stream Processing
+note	L:2025.03	A	Revise JREOPTION for Updated JDBC Data Connector	49	SAS/ACCESS to Spark
+note	L:2025.03	A	Update CAS Servers	49	
+page	50	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n09xbra4uccw52n1vftp3v6agdc9.htm
+note	S:2025.03	C	Ingress Requirements	50	
+note	S:2025.03	C	SAS with SingleStore	50	
+page	51	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0air5hmeo3o7pn1duatauyh28hy.htm
+note	S:2025.03	B	Delete espserver Before the Update	51	SAS Event Stream Processing
+note	S:2025.03	B	Impala ODBC Driver Client Change	51	SAS/ACCESS to Impala
+note	S:2025.03	B	Revised SAS Configurator for Open Source Transformer	51	
+note	S:2025.03	B	Save espserver Resources	51	SAS Event Stream Processing
+note	S:2025.03	B	Update Configuration for SAS Servers Using Kerberos on OpenShift	51	
+note	S:2025.03	B	Updated Storage Class Transformer	51	
+note	S:2025.03	A	Multiple Configuration Definitions for SAML Identity Providers	51	
+note	S:2025.03	A	Multiple OIDC Configurations with Same Issuer Property	51	
+note	S:2025.03	A	Restore Projects After Update	51	SAS Event Stream Processing
+note	S:2025.03	A	Revise JREOPTION for Updated JDBC Data Connector	51	SAS/ACCESS to Spark
+note	S:2025.03	A	Update CAS Servers	51	
+page	52	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1bjfnarh8hp8bn1g1lkq6lo7qxf.htm
+note	S:2025.04	C	Ingress Requirements	52	
+page	53	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1dw6ujahhf5aen1112afbtaya20.htm
+note	S:2025.04	B	Changes for Launcher Service Transformers	53	
+note	S:2025.04	B	Revised Configuration YAML File	53	SAS Detection Architecture
+note	S:2025.04	B	Update Configuration for SAS Servers Using Kerberos on OpenShift	53	
+note	S:2025.04	B	Updated Storage Class Transformer	53	
+note	S:2025.04	A	Guest Access	53	
+note	S:2025.04	A	Multiple Configuration Definitions for SAML Identity Providers	53	
+note	S:2025.04	A	Multiple OIDC Configurations with Same Issuer Property	53	
+note	S:2025.04	A	Update CAS Servers	53	
+page	54	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0u8mx20qt4mtdn10k2pxhsfwtnc.htm
+note	S:2025.05	C	Calico CNI Support	54	
+note	S:2025.05	C	Ingress Requirements	54	
+note	S:2025.05	C	Kubernetes Requirements	54	
+page	55	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p170l834s6dfp6n16n63y24ep0da.htm
+note	S:2025.05	B	Updated Storage Class Transformer	55	
+note	S:2025.05	A	Multiple OIDC Configurations with Same Issuer Property	55	
+note	S:2025.05	A	Update CAS Servers	55	
+page	56	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1isjfbcvlxxkpn147btgon9vyse.htm
+note	S:2025.06	C	Ingress Requirements	56	
+note	S:2025.06	C	Pod Changes	56	
+page	57	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0wrtd6gxizjjvn12iulns7d8ktb.htm
+note	S:2025.06	B	BuildKit Replaces Kaniko as Default for Container Images	57	SAS Decisions Runtime Builder
+note	S:2025.06	B	Revised ASTORES Transformer File	57	SAS Micro Analytic Service
+note	S:2025.06	B	Revised Time-Sensitive Configuration Files	57	SAS Decisions Runtime Builder
+note	S:2025.06	B	Updated CAS Host Launch Configuration Files	57	
+note	S:2025.06	B	Updated Storage Class Transformer	57	
+note	S:2025.06	A	Continue to Use Kaniko for Container Images	57	SAS Decisions Runtime Builder
+note	S:2025.06	A	Multiple OIDC Configurations with Same Issuer Property	57	
+note	S:2025.06	A	Restart the Daemon Buildkit Pod	57	SAS Decisions Runtime Builder
+note	S:2025.06	A	Update CAS Servers	57	
+page	58	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p0dciolgciffy0n1vbseevaildz2.htm
+note	S:2025.07	C	Ingress Requirements	58	
+note	S:2025.07	C	Pod Changes	58	
+page	59	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p17fx0z22l5j2hn1c5yx2r9fsyo9.htm
+note	S:2025.07	B	BuildKit Replaces Kaniko as Default for Container Images	59	SAS Decisions Runtime Builder
+note	S:2025.07	B	Revised ASTORES Transformer File	59	SAS Micro Analytic Service
+note	S:2025.07	B	Revised Configuration File	59	SAS Decisions Runtime Builder
+note	S:2025.07	B	Revised Time-Sensitive Configuration Files	59	SAS Decisions Runtime Builder
+note	S:2025.07	A	Continue to Use Kaniko for Container Images	59	SAS Decisions Runtime Builder
+note	S:2025.07	A	Restart the Daemon Buildkit Pod	59	SAS Decisions Runtime Builder
+note	S:2025.07	A	Update CAS Servers	59	
+page	60	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0rvrheig7af1hn1hfexkg3z791h.htm
+note	S:2025.08	C	Ingress Requirements	60	
+note	S:2025.08	C	Pod Changes	60	
+page	61	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p0cwchnxgq87jhn18iu3uaqzltl8.htm
+note	S:2025.08	B	BuildKit Replaces Kaniko as Default for Container Images	61	SAS Decisions Runtime Builder
+note	S:2025.08	B	JAVAOBJ Added to LOCKDOWN Default Blocked List	61	
+note	S:2025.08	B	JAVAOBJ Added to LOCKDOWN Default Blocked List	61	Model Studio
+note	S:2025.08	B	New Configuration File Format	61	SAS Data Quality
+note	S:2025.08	B	Revised SAS Configurator for Open Source Transformer	61	
+note	S:2025.08	B	Updated Configuration Transformer File	61	SAS SpeedyStore
+note	S:2025.08	A	Continue to Use Kaniko for Container Images	61	SAS Decisions Runtime Builder
+note	S:2025.08	A	Update CAS Servers	61	
+page	62	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0ac1l15l27mdon1vxzkan0jaudc.htm
+note	L:2025.09	C	Calico CNI Support	62	
+note	L:2025.09	C	Configuration File Revision and Reformatting	62	
+note	L:2025.09	C	Ingress Controller	62	
+note	L:2025.09	C	Kubernetes Requirements	62	
+note	L:2025.09	C	OpenShift Requirements	62	
+note	L:2025.09	C	Pod Changes	62	
+note	L:2025.09	C	Revised Configuration Files for Model Publish Service	62	
+page	63	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n05jvxmciwaybon1288b0z1htu1t.htm
+note	L:2025.09	B	Changes for Launcher Service Transformers	63	
+note	L:2025.09	B	JAVAOBJ Added to LOCKDOWN Default Blocked List	63	
+note	L:2025.09	B	JAVAOBJ Added to LOCKDOWN Default Blocked List	63	Model Studio
+note	L:2025.09	B	Kaniko No Longer Available for Container Images	63	SAS Decisions Runtime Builder
+note	L:2025.09	B	New Configuration File Format	63	SAS Data Quality
+note	L:2025.09	B	New Configuration File Format	63	SAS Model Publish Service
+note	L:2025.09	B	Remove Kaniko References	63	SAS Model Publish Service
+note	L:2025.09	B	Revised ASTORES Transformer File	63	SAS Micro Analytic Service
+note	L:2025.09	B	Revised Configuration File	63	SAS Decisions Runtime Builder
+note	L:2025.09	B	Revised Configuration YAML File	63	SAS Detection Architecture
+note	L:2025.09	B	Revised SAS Configurator for Open Source Transformer	63	
+note	L:2025.09	B	Revised Time-Sensitive Configuration Files	63	SAS Decisions Runtime Builder
+note	L:2025.09	B	Update Configuration for SAS Servers Using Kerberos on OpenShift	63	
+note	L:2025.09	B	Updated CAS Host Launch Configuration Files	63	
+note	L:2025.09	B	Updated Configuration Transformer File	63	SAS SpeedyStore
+note	L:2025.09	B	Updated Storage Class Transformer	63	
+note	L:2025.09	A	Guest Access	63	
+note	L:2025.09	A	Restart the Daemon Buildkit Pod	63	SAS Decisions Runtime Builder
+note	L:2025.09	A	Update CAS Servers	63	
+page	64	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0j8uossum1apdn1038ilxmu5fgq.htm
+note	S:2025.09	C	Calico CNI Support	64	
+note	S:2025.09	C	Configuration File Revision and Reformatting	64	
+note	S:2025.09	C	Ingress Requirements	64	
+note	S:2025.09	C	Kubernetes Requirements	64	
+note	S:2025.09	C	Pod Changes	64	
+note	S:2025.09	C	Revised Configuration Files for Model Publish Service	64	
+page	65	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0r2m3su802dl6n1c0sdwcd5qya5.htm
+note	S:2025.09	B	New Configuration File Format	65	SAS Model Publish Service
+note	S:2025.09	B	Removal of Support for Kaniko	65	SAS Decisions Runtime Builder
+note	S:2025.09	B	Remove Kaniko References	65	SAS Model Publish Service
+note	S:2025.09	A	Update CAS Servers	65	
+page	66	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p08zfkrqpv3cegn10xoqim0ahtco.htm
+note	S:2025.10	C	Pod Changes	66	
+note	S:2025.10	C	Revised Configuration Files for SAS Risk Cirrus KRM Service	66	
+note	S:2025.10	C	Upgraded Source Base Image	66	
+page	67	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p143z5lgcubvc3n1kf6qplb1y6f4.htm
+note	S:2025.10	B	New Configuration File Format	67	SAS Risk Cirrus KRM Service
+note	S:2025.10	B	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service	67	SAS Decisions Runtime Builder
+note	S:2025.10	A	Update CAS Servers	67	
+page	68	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0o05nk2jovcoun1kvc54q3hbv8b.htm
+note	S:2025.11	C	Requirements for External Language Integration	68	
+note	S:2025.11	C	Revised Configuration Files for SAS Detection Architecture	68	
+page	69	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1s2ui6rcxx9g2n1fgmgutliegrr.htm
+note	S:2025.11	B	BuildKit Adding Default Restrictions for Sizing	69	SAS Model Publish Service
+note	S:2025.11	B	New Configuration File Format	69	SAS Detection Architecture
+note	S:2025.11	B	SSH Authentication with Git Requires New File	69	SAS Studio
+note	S:2025.11	A	Update CAS Servers	69	
+page	70	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p1j1i7cf1d952jn1xgyr633mjbra.htm
+note	S:2025.12	C	Ingress Controller	70	
+note	S:2025.12	C	New Architecture for SAS Workload Orchestrator	70	
+note	S:2025.12	C	Pod Changes	70	
+page	71	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1o46g22z2n0m8n139o6i15pl6v7.htm
+note	S:2025.12	B	New Architecture for SAS Workload Orchestrator	71	
+note	S:2025.12	B	Revised SAS Configurator for Open Source Transformer	71	
+note	S:2025.12	B	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift	71	
+note	S:2025.12	A	Update CAS Servers	71	
+page	72	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0un6tc4yhl27en14tkairlhy1qb.htm
+note	S:2026.01	C	Ingress Controller	72	
+note	S:2026.01	C	Pod Changes	72	
+page	73	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1ncdjk3fdlhh2n1q9bv6ahhplbv.htm
+note	S:2026.01	B	Revised SAS Configurator for Open Source Transformer	73	
+note	S:2026.01	A	Update CAS Servers	73	
+page	74	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p1cw99ilf5aunin1qg6av413vwbk.htm
+note	S:2026.02	C	Ingress Controller	74	
+note	S:2026.02	C	Kubernetes Requirements	74	
+note	S:2026.02	C	Pod Change	74	
+note	S:2026.02	C	Revised Configuration Files for Backup and Restore	74	
+page	75	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1jd7jd2fjxdotn1mqktmh7kkl59.htm
+note	S:2026.02	B	New Configuration File Format for Backup and Restore	75	
+note	S:2026.02	B	Revised SAS Configurator for Open Source Transformer	75	
+note	S:2026.02	A	Update CAS Servers	75	
+page	76	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p01vtmtqc316lhn1ips6ucsq8zaa.htm
+note	L:2026.03	C	Ingress Controller	76	
+note	L:2026.03	C	Internal OpenSearch	76	
+note	L:2026.03	C	Kubernetes Requirements	76	
+note	L:2026.03	C	New Architecture for SAS Workload Orchestrator	76	
+note	L:2026.03	C	Pod Change	76	
+note	L:2026.03	C	Pod Changes	76	
+note	L:2026.03	C	Red Hat OpenShift Support	76	
+note	L:2026.03	C	Requirements for External Language Integration	76	
+note	L:2026.03	C	Revised Configuration Files for Backup and Restore	76	
+note	L:2026.03	C	Revised Configuration Files for SAS Detection Architecture	76	
+note	L:2026.03	C	Revised Configuration Files for SAS Risk Cirrus KRM Service	76	
+note	L:2026.03	C	Upgraded Source Base Image	76	
+page	77	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n01vdzhtoz4lk8n1fzmfw3vm5v8a.htm
+note	L:2026.03	B	BuildKit Adding Default Restrictions for Sizing	77	SAS Model Publish Service
+note	L:2026.03	B	New Architecture for SAS Workload Orchestrator	77	
+note	L:2026.03	B	New Configuration File Format	77	SAS Detection Architecture
+note	L:2026.03	B	New Configuration File Format	77	SAS Risk Cirrus KRM Service
+note	L:2026.03	B	New Configuration File Format for Backup and Restore	77	
+note	L:2026.03	B	New PROC R Requires Revisions to Resource File	77	
+note	L:2026.03	B	Reorganized Directory Structure	77	SAS RFC Solution Configuration
+note	L:2026.03	B	Revised SAS Configurator for Open Source Transformer	77	
+note	L:2026.03	B	Revised odbc.ini File	77	
+note	L:2026.03	B	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service	77	SAS Decisions Runtime Builder
+note	L:2026.03	B	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift	77	
+note	L:2026.03	B	SSH Authentication with Git Requires New File	77	SAS Studio
+note	L:2026.03	B	Upgrade to OpenSearch 3.x	77	
+note	L:2026.03	A	OpenSearch 3 Post-Upgrade Validation	77	
+note	L:2026.03	A	Removal of System Table Storage for Context Records Replication	77	SAS Visual Investigator
+note	L:2026.03	A	Update CAS Servers	77	
+page	78	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1kzajp2jpkbpan1ka13arpf8dpo.htm
+note	S:2026.03	C	Ingress Controller	78	
+note	S:2026.03	C	Internal OpenSearch	78	
+note	S:2026.03	C	Red Hat OpenShift Support	78	
+page	79	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n02tdw9xc6w8h9n1teq1252svcdg.htm
+note	S:2026.03	B	New PROC R Requires Revisions to Resource File	79	
+note	S:2026.03	B	Reorganized Directory Structure	79	SAS RFC Solution Configuration
+note	S:2026.03	B	Revised SAS Configurator for Open Source Transformer	79	
+note	S:2026.03	B	Upgrade to OpenSearch 3.x	79	
+note	S:2026.03	A	OpenSearch 3 Post-Upgrade Validation	79	
+note	S:2026.03	A	Removal of System Table Storage for Context Records Replication	79	SAS Visual Investigator
+note	S:2026.03	A	Update CAS Servers	79	
+page	80	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p1wo5icfmhq412n1t05vopp4g3q6.htm
+note	S:2026.04	C	SAS In-Database Technologies for Azure Synapse Analytics	80	
+page	81	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1ht1vetyqinfzn1lhbc9daz9z2u.htm
+note	S:2026.04	B	Password Properties Moved to Secrets	81	SAS Detection Architecture
+note	S:2026.04	A	Update CAS Servers	81	
+page	82	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1sf0oji8scrntn1g0y9ivfidktu.htm
+note	S:2026.05	C	CAS REST API Authentication	82	
+note	S:2026.05	C	Calico CNI Support	82	
+note	S:2026.05	C	Ingress Controller Requirements	82	
+note	S:2026.05	C	Kubernetes Requirements	82	
+note	S:2026.05	C	Red Hat OpenShift Support	82	
+page	83	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1nd1i0oalpjfwn14e0k1rt9ooms.htm
+note	S:2026.05	A	CAS REST API Authentication	83	
+note	S:2026.05	A	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate	83	
+note	S:2026.05	A	Update CAS Servers	83	
+page	84	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1v2102axy73ymn1ngwx3nymq0z0.htm
+note	S:2026.06	C	Pod Change	84	
+note	S:2026.06	C	PostgreSQL Support (External PostgreSQL Only)	84	
+page	85	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1imwha4n1udpln1bp5hatfd7hbu.htm
+note	S:2026.06	B	Revised odbc.ini File	85	
+note	S:2026.06	A	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server	85	SAS/ACCESS Interface to Microsoft SQL Server
+note	S:2026.06	A	Update CAS Servers	85	
+page	86	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1ukm5i84c7vxhn10u32xrq6cubh.htm
+note	S:2026.07	C	Pod Changes	86	
+page	87	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1tqqxhbzirihmn1lj3nnmsutvf1.htm
+note	S:2026.07	B	Removal of Support for Process Orchestration and Its Internal Apache Airflow	87	
+note	S:2026.07	B	Revised SAS Configurator for Open Source Transformer	87	
+note	S:2026.07	B	Revised odbc.ini File	87	
+note	S:2026.07	A	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts	87	
+note	S:2026.07	A	Update CAS Servers	87	
+page	88	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n0wh60galk740hn11wsxbgobb4iv.htm
+note	S:2026.08	B	Apply and Bind New Security Context Constraint	88	SAS Model Repository Service
+note	S:2026.08	B	Fast Execution Resource Management Infrastructure Changes	88	
+note	S:2026.08	B	Revised odbc.ini File	88	
+note	S:2026.08	A	Update CAS Servers	88	
+page	89	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n0svpu7rcon540n1nelfhfhkd31j.htm
+note	L:2026.09	C	CAS REST API Authentication	89	
+note	L:2026.09	C	Calico CNI Support	89	
+note	L:2026.09	C	Ingress Controller Requirements	89	
+note	L:2026.09	C	Kubernetes Requirements	89	
+note	L:2026.09	C	Kustomize Requirement	89	
+note	L:2026.09	C	Library Compatibility	89	
+note	L:2026.09	C	Pod Changes	89	
+note	L:2026.09	C	Red Hat OpenShift Support	89	
+note	L:2026.09	C	SAS Infrastructure Data Server and SAS Common Data Store	89	
+page	90	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1mz08ti98whkin0zeliogfhf5m8.htm
+note	L:2026.09	B	Amazon Web Services and FIPS	90	
+note	L:2026.09	B	Apply and Bind New Security Context Constraint	90	SAS Model Repository Service
+note	L:2026.09	B	CAS Backing Store Now the Default	90	
+note	L:2026.09	B	Ensure OpenSearch Successfully Upgraded to 3.x	90	
+note	L:2026.09	B	Fast Execution Resource Management Infrastructure Changes	90	
+note	L:2026.09	B	Password Properties Moved to Secrets	90	SAS Detection Architecture
+note	L:2026.09	B	Removal of Support for Process Orchestration and Its Internal Apache Airflow	90	
+note	L:2026.09	B	Revised Container Security Transformer File	90	
+note	L:2026.09	B	Revised SAS Configurator for Open Source Transformer	90	
+note	L:2026.09	B	Revised database-transformer.yaml File	90	
+note	L:2026.09	B	Revised odbc.ini File	90	
+note	L:2026.09	B	Upgrade to PostgreSQL 17	90	
+note	L:2026.09	A	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server	90	SAS/ACCESS Interface to Microsoft SQL Server
+note	L:2026.09	A	CAS REST API Authentication	90	
+note	L:2026.09	A	OpenSearch 3 Post-Upgrade Validation	90	
+note	L:2026.09	A	PostgreSQL 17 Post-Upgrade Processing	90	
+note	L:2026.09	A	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts	90	
+note	L:2026.09	A	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate	90	
+note	L:2026.09	A	Update CAS Servers	90	
+page	91	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1v0i00u5w94xrn1kckq17ry18iw.htm
+note	S:2026.09	C	Ingress Controller Requirements	91	
+note	S:2026.09	C	Kubernetes Requirements	91	
+note	S:2026.09	C	Kustomize Requirement	91	
+note	S:2026.09	C	Red Hat OpenShift Support	91	
+note	S:2026.09	C	SAS Infrastructure Data Server and SAS Common Data Store	91	
+page	92	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/p1j2uiz2ud0036n1qq95k9kbmy0p.htm
+note	S:2026.09	B	Amazon Web Services and FIPS	92	
+note	S:2026.09	B	CAS Backing Store Now the Default	92	
+note	S:2026.09	B	Ensure OpenSearch Successfully Upgraded to 3.x	92	
+note	S:2026.09	B	Revised Container Security Transformer File	92	
+note	S:2026.09	B	Revised database-transformer.yaml File	92	
+note	S:2026.09	B	Upgrade to PostgreSQL 17	92	
+note	S:2026.09	A	OpenSearch 3 Post-Upgrade Validation	92	
+note	S:2026.09	A	PostgreSQL 17 Post-Upgrade Processing	92	
+note	S:2026.09	A	Update CAS Servers	92	
+page	93	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/p1e3q5ib0e36tnn1rd6m8dow1exp.htm
+note	S:2026.10	C	Red Hat OpenShift Support	93	
+page	94	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1dssplcjp14e1n1axamucvps4w3.htm
+note	S:2026.10	B	Amazon Web Services and FIPS	94	
+note	S:2026.10	B	CAS Backing Store Now the Default	94	
+note	S:2026.10	B	Revised Container Security Transformer File	94	
+note	S:2026.10	B	SAS Clinical Data Transformation Deployment Location	94	SAS Clinical Data Transformation
+note	S:2026.10	A	Update CAS Servers	94	
+page	95	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n04feat0nv5wtin1uhvh9ixpligv.htm
+note	S:2026.11	C	Authorization Rules Are Required for Custom Applications	95	
+note	S:2026.11	C	Cluster Ingress	95	
+note	S:2026.11	C	Credentials Service and Kubernetes Secret Management	95	
+note	S:2026.11	C	Kustomize Requirement	95	
+note	S:2026.11	C	Red Hat OpenShift Support	95	
+page	96	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1ellgcz6w27r8n1l0lz9sq81p8o.htm
+note	S:2026.11	B	Add SAS Vault Server to an Existing SAS Viya Deployment	96	
+note	S:2026.11	B	Amazon Web Services and FIPS	96	
+note	S:2026.11	B	CAS Backing Store Now the Default	96	
+note	S:2026.11	B	SAS Migration Management Deployed By Default	96	
+note	S:2026.11	A	Update CAS Servers	96	
+page	97	https://go.documentation.sas.com/doc/en/itopscdc/v_083/itopswn/n1oe2sjsf8swhpn16lbs2hyxmajy.htm
+note	S:2026.12	C	Red Hat OpenShift Support	97	
+page	98	https://go.documentation.sas.com/doc/en/itopscdc/v_083/dplynotes/n1612lfcm29nwbn1v6kzh4vn11v6.htm
+note	S:2026.12	B	Revise Parameters in kustomization.yaml File	98	SAS Event Stream Processing
+note	S:2026.12	B	Revised CAS Transformer for CPU and Memory Size	98	
+note	S:2026.12	B	Revised SAS Configurator for Open Source Transformer	98	
+note	S:2026.12	A	Update CAS Servers	98	
 path	stable	3
 path	lts	1
-nginxmin	2025.02	1.9.6
-nginxmin	2025.05	1.10.1
-nginxmin	2025.09	1.12.1
-nginxmin	2026.05	1.14.0
-nginxbad	2025.03	2025.07	1.13.0
-nginxretired	2025.12
-contourmin	2026.02	1.31.0
-contourmin	2026.05	1.32.0
-contourmin	2026.09	1.33.0
-pod	2024.04	*	sas-text-concepts	-
-pod	2024.04	*	sas-drive	-
-pod	2024.05	*	sas-activities	sas-content
-pod	2024.05	*	sas-report-operations	sas-visual-analytics
-pod	2024.05	*	sas-category-execution-provider	sas-text-analytics-execution
-pod	2024.05	*	sas-concept-execution-provider	sas-text-analytics-execution
-pod	2024.05	*	sas-parse-execution-provider	sas-text-analytics-execution
-pod	2024.05	*	sas-sentiment-execution-provider	sas-text-analytics-execution
-pod	2024.05	*	sas-topic-execution-provider	sas-text-analytics-execution
-pod	2024.06	*	sas-business-rules-services	sas-business-rules, sas-reference-data
-pod	2024.06	*	sas-decisions-definitions	sas-decisions, sas-treatment-definitions
-pod	2024.06	*	sas-forecasting-comparison	sas-forecasting
-pod	2024.06	*	sas-forecasting-exploration	sas-forecasting
-pod	2024.06	*	sas-forecasting-gateway	sas-forecasting
-pod	2024.06	*	sas-forecasting-pipelines	sas-forecasting
-pod	2024.07	*	sas-templates	sas-collaboration
-pod	2024.07	*	sas-report-renderer	sas-report-renderers
-pod	2024.07	*	sas-workflow	sas-workflow-engine
-pod	2024.07	*	sas-workflow-definition-history	sas-workflow-history
-pod	2024.07	*	sas-documents	sas-text-analytics-data
-pod	2024.07	*	sas-terms-management	sas-text-analytics-data
-pod	2024.07	*	sas-topic-management	sas-text-analytics-data
-pod	2024.07	*	sas-event-stream-processing-streamviewer-app	-
-pod	2024.08	*	sas-category-taxonomy	sas-text-analytics-taxonomies
-pod	2024.08	*	sas-concept-taxonomy	sas-text-analytics-taxonomies
-pod	2024.08	*	sas-folders	sas-file-store
-pod	2024.08	*	sas-types	sas-file-store
-pod	2024.08	*	sas-geo-enrichment	sas-geography
-pod	2024.09	*	sas-forecasting-data-definitions	sas-forecasting
-pod	2024.09	*	sas-forecasting-filters	sas-forecasting
-pod	2024.09	*	sas-forecasting-events	sas-forecasting
-pod	2024.09	*	sas-forecasting-models	sas-forecasting
-pod	2024.09	*	sas-forecasting-overrides	sas-forecasting
-pod	2024.10	*	sas-visual-analytics-administration	sas-visual-analytics-app
-pod	2024.11	*	sas-links	sas-visual-analytics-app
-pod	2024.12	StatefulSet	sas-redis-server-0	sas-redis-server
-pod	2024.12	StatefulSet	sas-redis-server-1	sas-redis-server
-pod	2024.12	StatefulSet	sas-redis-server-2	sas-redis-server
-pod	2025.02	*	sas-business-rules	sas-decisions-framework
-pod	2025.02	*	sas-reference-data	sas-decisions-framework
-pod	2025.02	*	sas-config-reconciler	sas-configuration
-pod	2025.06	*	sas-model-management	sas-model-manager
-pod	2025.06	*	sas-model-repository	sas-model-manager
-pod	2025.07	*	sas-feature-flags	sas-configuration
-pod	2025.07	*	sas-redis-operator	-
-pod	2025.08	*	sas-data-mining-models	sas-data-mining-project-resources
-pod	2025.09	*	sas-decisions	sas-decisions-framework
-pod	2025.09	*	sas-data-plans	- (SAS Data Studio retired)
-pod	2025.09	*	sas-data-studio-app	- (SAS Data Studio retired)
-pod	2025.09	*	sas-discovery-services	- (SAS Data Studio retired)
-pod	2025.09	*	sas-transformations	- (SAS Data Studio retired)
-pod	2025.10	*	sas-decisions-runtime-builder	sas-model-publish
-pod	2025.10	*	buildkitd	sas-buildkitd
-pod	2025.12	DaemonSet	sas-workload-orchestrator	sas-workload-orchestrator-server
-pod	2026.01	*	sas-studio-development	sas-data-flows
-pod	2026.02	*	sas-device-management	-
-pod	2026.06	*	sas-drive-app	-
-pod	2026.07	*	sas-process-orchestration	- (Process Orchestration removed)
-pod	2026.07	*	sas-airflow*	- (Process Orchestration removed)
+nginxmin	S:2025.02	1.9.6
+nginxmin	S:2025.05	1.10.1
+nginxmin	S:2025.09	1.12.1
+nginxmin	S:2026.05	1.14.0
+nginxbad	S:2025.03	2025.07	1.13.0
+nginxretired	S:2025.12
+contourmin	S:2026.02	1.31.0
+contourmin	S:2026.05	1.32.0
+contourmin	S:2026.09	1.33.0
+pod	S:2024.04	*	sas-text-concepts	-
+pod	S:2024.04	*	sas-drive	-
+pod	S:2024.05	*	sas-activities	sas-content
+pod	S:2024.05	*	sas-report-operations	sas-visual-analytics
+pod	S:2024.05	*	sas-category-execution-provider	sas-text-analytics-execution
+pod	S:2024.05	*	sas-concept-execution-provider	sas-text-analytics-execution
+pod	S:2024.05	*	sas-parse-execution-provider	sas-text-analytics-execution
+pod	S:2024.05	*	sas-sentiment-execution-provider	sas-text-analytics-execution
+pod	S:2024.05	*	sas-topic-execution-provider	sas-text-analytics-execution
+pod	S:2024.06	*	sas-business-rules-services	sas-business-rules, sas-reference-data
+pod	S:2024.06	*	sas-decisions-definitions	sas-decisions, sas-treatment-definitions
+pod	S:2024.06	*	sas-forecasting-comparison	sas-forecasting
+pod	S:2024.06	*	sas-forecasting-exploration	sas-forecasting
+pod	S:2024.06	*	sas-forecasting-gateway	sas-forecasting
+pod	S:2024.06	*	sas-forecasting-pipelines	sas-forecasting
+pod	S:2024.07	*	sas-templates	sas-collaboration
+pod	S:2024.07	*	sas-report-renderer	sas-report-renderers
+pod	S:2024.07	*	sas-workflow	sas-workflow-engine
+pod	S:2024.07	*	sas-workflow-definition-history	sas-workflow-history
+pod	S:2024.07	*	sas-documents	sas-text-analytics-data
+pod	S:2024.07	*	sas-terms-management	sas-text-analytics-data
+pod	S:2024.07	*	sas-topic-management	sas-text-analytics-data
+pod	S:2024.07	*	sas-event-stream-processing-streamviewer-app	-
+pod	S:2024.08	*	sas-category-taxonomy	sas-text-analytics-taxonomies
+pod	S:2024.08	*	sas-concept-taxonomy	sas-text-analytics-taxonomies
+pod	S:2024.08	*	sas-folders	sas-file-store
+pod	S:2024.08	*	sas-types	sas-file-store
+pod	S:2024.08	*	sas-geo-enrichment	sas-geography
+pod	S:2024.09	*	sas-forecasting-data-definitions	sas-forecasting
+pod	S:2024.09	*	sas-forecasting-filters	sas-forecasting
+pod	S:2024.09	*	sas-forecasting-events	sas-forecasting
+pod	S:2024.09	*	sas-forecasting-models	sas-forecasting
+pod	S:2024.09	*	sas-forecasting-overrides	sas-forecasting
+pod	S:2024.10	*	sas-visual-analytics-administration	sas-visual-analytics-app
+pod	S:2024.11	*	sas-links	sas-visual-analytics-app
+pod	S:2024.12	StatefulSet	sas-redis-server-0	sas-redis-server
+pod	S:2024.12	StatefulSet	sas-redis-server-1	sas-redis-server
+pod	S:2024.12	StatefulSet	sas-redis-server-2	sas-redis-server
+pod	S:2025.02	*	sas-business-rules	sas-decisions-framework
+pod	S:2025.02	*	sas-reference-data	sas-decisions-framework
+pod	S:2025.02	*	sas-config-reconciler	sas-configuration
+pod	S:2025.06	*	sas-model-management	sas-model-manager
+pod	S:2025.06	*	sas-model-repository	sas-model-manager
+pod	S:2025.07	*	sas-feature-flags	sas-configuration
+pod	S:2025.07	*	sas-redis-operator	-
+pod	S:2025.08	*	sas-data-mining-models	sas-data-mining-project-resources
+pod	S:2025.09	*	sas-decisions	sas-decisions-framework
+pod	S:2025.09	*	sas-data-plans	- (SAS Data Studio retired)
+pod	S:2025.09	*	sas-data-studio-app	- (SAS Data Studio retired)
+pod	S:2025.09	*	sas-discovery-services	- (SAS Data Studio retired)
+pod	S:2025.09	*	sas-transformations	- (SAS Data Studio retired)
+pod	S:2025.10	*	sas-decisions-runtime-builder	sas-model-publish
+pod	S:2025.10	*	buildkitd	sas-buildkitd
+pod	S:2025.12	DaemonSet	sas-workload-orchestrator	sas-workload-orchestrator-server
+pod	S:2026.01	*	sas-studio-development	sas-data-flows
+pod	S:2026.02	*	sas-device-management	-
+pod	S:2026.06	*	sas-drive-app	-
+pod	S:2026.07	*	sas-process-orchestration	- (Process Orchestration removed)
+pod	S:2026.07	*	sas-airflow*	- (Process Orchestration removed)
+pod	L:2025.03	*	sas-business-rules	sas-decisions-framework
+pod	L:2025.03	*	sas-reference-data	sas-decisions-framework
+pod	L:2025.03	*	sas-config-reconciler	sas-configuration
+pod	L:2025.03	*	sas-links	sas-visual-analytics-app
+pod	L:2025.03	*	sas-visual-analytics-administration	sas-visual-analytics-app
+pod	L:2025.03	StatefulSet	sas-redis-server-0	sas-redis-server
+pod	L:2025.03	StatefulSet	sas-redis-server-1	sas-redis-server
+pod	L:2025.03	StatefulSet	sas-redis-server-2	sas-redis-server
+pod	L:2025.09	*	sas-redis-operator	-
+pod	L:2025.09	*	sas-data-plans	- (SAS Data Studio retired)
+pod	L:2025.09	*	sas-data-studio-app	- (SAS Data Studio retired)
+pod	L:2025.09	*	sas-discovery-services	- (SAS Data Studio retired)
+pod	L:2025.09	*	sas-transformations	- (SAS Data Studio retired)
+pod	L:2025.09	*	sas-decisions	sas-decisions-framework
+pod	L:2025.09	*	sas-data-mining-models	sas-data-mining-project-resources
+pod	L:2025.09	*	sas-feature-flags	sas-configuration
+pod	L:2025.09	*	sas-model-management	sas-model-manager
+pod	L:2025.09	*	sas-model-repository	sas-model-manager
+pod	L:2026.03	*	sas-device-management	-
+pod	L:2026.03	*	sas-studio-development	sas-data-flows
+pod	L:2026.03	*	sas-decisions-runtime-builder	sas-model-publish
+pod	L:2026.03	*	buildkitd	sas-buildkitd
+pod	L:2026.03	DaemonSet	sas-workload-orchestrator	sas-workload-orchestrator-server
+pod	L:2026.09	*	sas-process-orchestration	- (Process Orchestration removed)
+pod	L:2026.09	*	sas-airflow*	- (Process Orchestration removed)
+pod	L:2026.09	*	sas-drive-app	-
+nginxmin	L:2025.03	1.9.6
+nginxbad	L:2025.03	2025.03	1.13.0
+nginxretired	L:2025.03
+nginxmin	L:2025.09	1.12.1
+nginxmin	L:2026.03	1.14.0
+contourmin	L:2026.03	1.30.0
+nginxmin	L:2026.09	1.14.0
+contourmin	L:2026.09	1.33.0
+notewhen	L:2026.09	ACCELERATOR Procedure Requires New Properties in the LIBNAME Connection to Microsoft SQL Server	manual only if PROC ACCELERATOR runs in Azure Synapse with SAS/ACCESS Interface to Microsoft SQL Server
+notewhen	S:2026.11	Add SAS Vault Server to an Existing SAS Viya Deployment	always
+notewhen	L:2026.09,S:2026.09,S:2026.10,S:2026.11	Amazon Web Services and FIPS	pg external && platform aws
+notewhen	S:2026.08,L:2026.09	Apply and Bind New Security Context Constraint	platform openshift && manual run kubectl get scc sas-model-repository: if it exists, apply and bind the new SCC
+notewhen	S:2026.11	Authorization Rules Are Required for Custom Applications	manual only if custom applications are registered as OAuth clients (review their authorization rules)
+notewhen	L:2026.03	BuildKit Adding Default Restrictions for Sizing	ref site-config/sas-model-publish/buildkit
+notewhen	L:2026.09,S:2026.09,S:2026.10,S:2026.11	CAS Backing Store Now the Default	cas && ref cas-enable-default-backing-store.yaml|cas-enable-backing-store.yaml
+notewhen	L:2026.09,L:2026.09	CAS REST API Authentication	cas
+notewhen	L:2025.09	Calico CNI Support	manual only for upstream open-source Kubernetes with Calico (3.29 or later required)
+notewhen	L:2026.09	Calico CNI Support	manual only for upstream open-source Kubernetes with Calico (3.30 or later required)
+notewhen	L:2025.03	Change to CAS Backing Store Enablement	cas && casenv TK_BACKING_STORE_DIR
+notewhen	L:2025.09	Changes for Launcher Service Transformers	ref launcher-user-process-limit.yaml|launcher-super-user-process-limit.yaml
+notewhen	S:2026.11	Cluster Ingress	manual only if a Kubernetes Gateway API implementation is planned for ingress
+notewhen	L:2025.09	Configuration File Revision and Reformatting	always
+notewhen	L:2025.03	Configure the Multi-Language Python Library for the Enhanced SAS Compute Server	manual only if Python is wanted in the SAS Compute Server and is not configured yet
+notewhen	S:2026.11	Credentials Service and Kubernetes Secret Management	always
+notewhen	L:2025.03	Delete espserver Before the Update	workload sas-event-stream-processing*|sas-esp-operator
+notewhen	L:2025.03	Enable Risk Cirrus Objects Features	ref site-config/risk-cirrus-builder/resources/sas_risk_cirrus_builder_transform.yaml
+notewhen	L:2026.09,S:2026.09	Ensure OpenSearch Successfully Upgraded to 3.x	opensearch internal
+notewhen	L:2025.03	Ensure RabbitMQ Feature Flags Are Enabled	always
+notewhen	S:2026.08,L:2026.09	Fast Execution Resource Management Infrastructure Changes	workload sas-fermi-redis-server && manual skip it if the serviceName of StatefulSet sas-fermi-redis-server is sas-fermi-redis-server-cluster
+notewhen	L:2025.03,L:2025.09	Guest Access	manual only if guest access is enabled for SAS Job Execution Web Application
+notewhen	L:2025.03	Impala ODBC Driver Client Change	contains site-config/data-access/sas-access.properties CLOUDERAIMPALAINI
+notewhen	L:2025.03,L:2025.09,L:2026.03	Ingress Controller	ingress nginx
+notewhen	L:2026.09,S:2026.09	Ingress Controller Requirements	requirement ingress
+notewhen	L:2026.03	Internal OpenSearch	opensearch internal
+notewhen	L:2025.09	JAVAOBJ Added to LOCKDOWN Default Blocked List @ Model Studio	manual only if programs use the JAVAOBJ access method
+notewhen	L:2025.09	JAVAOBJ Added to LOCKDOWN Default Blocked List @ 	manual only if programs use the JAVAOBJ access method
+notewhen	L:2025.09	Kaniko No Longer Available for Container Images	ref site-config/sas-decisions-runtime-builder/kaniko
+notewhen	L:2025.09,L:2026.03,L:2026.09,S:2026.09	Kubernetes Requirements	requirement k8s
+notewhen	L:2026.09,S:2026.09,S:2026.11	Kustomize Requirement	requirement kust
+notewhen	L:2026.09	Library Compatibility	manual verify that client libraries or other components do not need the compat-openssl11 library
+notewhen	L:2025.03	Multiple Configuration Definitions for SAML Identity Providers	manual check the SAML identity providers configuration for duplicate entityID values
+notewhen	L:2025.03	Multiple OIDC Configurations with Same Issuer Property	manual check the OIDC configurations for duplicate issuer values
+notewhen	L:2026.03,L:2026.03	New Architecture for SAS Workload Orchestrator	always
+notewhen	L:2025.09	New Configuration File Format @ SAS Data Quality	ref data-quality/storageclass/storage-class-transformer.yaml
+notewhen	L:2025.09	New Configuration File Format @ SAS Model Publish Service	ref site-config/sas-model-publish/git
+notewhen	L:2026.03	New Configuration File Format @ SAS Detection Architecture	path site-config/sas-detection
+notewhen	L:2026.03	New Configuration File Format @ SAS Risk Cirrus KRM Service	ref sas-risk-cirrus-krm/resources/krm_transform.yaml
+notewhen	L:2026.03	New Configuration File Format for Backup and Restore	refsite sas-backup-pv-copy-cleanup-job-modify-resources-transformer|sas-scheduled-backup-all-sources-change-default-schedule|sas-scheduled-backup-incr-job-change-default-schedule|sas-backup-job-modify-resources-transformer|sas-common-backup-data-storage-size-transformer|sas-common-backup-data-storage-class-transformer|sas-scheduled-backup-job-change-default-backup-transformer|sas-restore-job-modify-resources-transformer|sas-migration-job-modify-resources-transformer
+notewhen	L:2026.03	New PROC R Requires Revisions to Resource File	ref site-config/sas-open-source-config/r
+notewhen	L:2026.03,L:2026.09,S:2026.09	OpenSearch 3 Post-Upgrade Validation	opensearch internal
+notewhen	L:2025.09	OpenShift Requirements	requirement ocp
+notewhen	L:2025.03	PVC Changes	ref sas-event-stream-processing-studio-app/pvc|sas-event-stream-processing-studio-app/data/data-transformer.yaml|sas-event-stream-manager-app/data/data-transformer.yaml|sas-event-stream-manager-app/pvc/pvc-transformer.yaml
+notewhen	L:2026.09	Password Properties Moved to Secrets	path site-config/sas-detection/kustomization.yaml
+notewhen	L:2026.03	Pod Change	pods
+notewhen	L:2025.03,L:2025.09,L:2026.03,S:2026.07,L:2026.09	Pod Changes	pods
+notewhen	L:2026.09,S:2026.09	PostgreSQL 17 Post-Upgrade Processing	pg internal
+notewhen	L:2026.03,L:2026.09,S:2026.09,S:2026.10,S:2026.11,S:2026.12	Red Hat OpenShift Support	requirement ocp
+notewhen	L:2025.03	Red Hat OpenShift and Root Routes	platform openshift && method kubectl
+notewhen	S:2026.07,L:2026.09	Removal of Support for Process Orchestration and Associated Apache Airflow Artifacts	ref airflow|process-orchestration
+notewhen	S:2026.07,L:2026.09	Removal of Support for Process Orchestration and Its Internal Apache Airflow	ref airflow|process-orchestration
+notewhen	L:2026.03	Removal of System Table Storage for Context Records Replication	manual only if SAS Visual Investigator flows store replication records in a system table
+notewhen	L:2025.09	Remove Kaniko References	ref site-config/sas-model-publish/kaniko|sas-model-publish/kaniko/kaniko-transformer.yaml
+notewhen	L:2026.03	Reorganized Directory Structure	ref site-config/sas-rfc-solution-workloads/install
+notewhen	L:2025.03	Required Ingress Controller Configuration	ingress nginx && nginxmin 1.12.0
+notewhen	L:2026.03	Requirements for External Language Integration	manual only if Python or R is integrated (the binaries must be built for UBI9)
+notewhen	L:2025.09	Restart the Daemon Buildkit Pod	ref site-config/sas-decisions-runtime-builder/buildkit
+notewhen	L:2025.03	Restore Projects After Update	workload sas-event-stream-processing*|sas-esp-operator && manual only if espserver resources were saved before the update
+notewhen	L:2025.03	Revise JREOPTION for Updated JDBC Data Connector	manual only if the Simba Databricks JDBC data connector is used
+notewhen	L:2025.09	Revised ASTORES Transformer File	refsite astores-transformer.yaml
+notewhen	L:2025.09	Revised Configuration File	ref site-config/sas-decisions-runtime-builder/buildkit
+notewhen	L:2026.03	Revised Configuration Files for Backup and Restore	refsite sas-backup-pv-copy-cleanup-job-modify-resources-transformer|sas-scheduled-backup-all-sources-change-default-schedule|sas-scheduled-backup-incr-job-change-default-schedule|sas-backup-job-modify-resources-transformer|sas-common-backup-data-storage-size-transformer|sas-common-backup-data-storage-class-transformer|sas-scheduled-backup-job-change-default-backup-transformer|sas-restore-job-modify-resources-transformer|sas-migration-job-modify-resources-transformer
+notewhen	L:2025.09	Revised Configuration Files for Model Publish Service	ref site-config/sas-model-publish/git
+notewhen	L:2026.03	Revised Configuration Files for SAS Detection Architecture	path site-config/sas-detection
+notewhen	L:2026.03	Revised Configuration Files for SAS Risk Cirrus KRM Service	ref sas-risk-cirrus-krm/resources/krm_transform.yaml
+notewhen	L:2025.09	Revised Configuration YAML File	path site-config/sas-detection/detection-engine-deployment.yaml
+notewhen	L:2026.09,S:2026.09,S:2026.10	Revised Container Security Transformer File	ref container-security/configmap-inputs.yaml
+notewhen	L:2025.03	Revised Overlay Requires Revision to Base kustomization.yaml File	platform openshift && ref sas-model-repository/service-account/sa.yaml|sas-model-repository/service-account/sa-transformer.yaml
+notewhen	L:2025.03,L:2025.09,L:2026.03,S:2026.07,L:2026.09,S:2026.12	Revised SAS Configurator for Open Source Transformer	ref change-configuration.yaml
+notewhen	L:2025.09	Revised Time-Sensitive Configuration Files	ref site-config/sas-decisions-runtime-builder/buildkit
+notewhen	L:2026.09,S:2026.09	Revised database-transformer.yaml File	pg external && manual open each dataserver-transformer.yaml in kustomization.yaml: replace it if it does not set sas.com~1database-server-location to external
+notewhen	L:2026.03,S:2026.07,S:2026.08,L:2026.09	Revised odbc.ini File	manual run %put %quote(%sysget(ODBCINI)); in SAS Studio: if it is not /opt/sas/viya/home/lib64/accessclients/odbc.ini, revise that file
+notewhen	L:2025.03	SAS Allowance for Credit Loss Configuration Changes	ref site-config/sas-risk-cirrus-acl/resources/acl_transform.yaml
+notewhen	L:2025.03	SAS Asset and Liability Management Configuration Changes	ref site-config/sas-risk-cirrus-alm/resources/alm_transform.yaml
+notewhen	S:2026.10	SAS Clinical Data Transformation Deployment Location	manual only if SAS Clinical Acceleration is deployed
+notewhen	L:2026.03	SAS Decisions Runtime Builder Service Merging with SAS Model Publish Service	path site-config/sas-decisions-runtime-builder
+notewhen	L:2025.03	SAS Dynamic Actuarial Modeling Configuration Changes	ref site-config/sas-risk-cirrus-pcpricing/resources/pcpricing_transform.yaml
+notewhen	L:2025.03	SAS Expected Credit Loss Configuration Changes	ref site-config/sas-risk-cirrus-ecl/resources/ecl_transform.yaml
+notewhen	L:2026.09,S:2026.09	SAS Infrastructure Data Server and SAS Common Data Store	pg internal,external
+notewhen	L:2025.03	SAS Insurance Capital Management Configuration Changes	ref site-config/sas-risk-cirrus-icm/resources/icm_transform.yaml
+notewhen	L:2025.03	SAS Insurance Contract Valuation Foundation Configuration Changes	ref site-config/sas-risk-cirrus-icv/resources/icv_transform.yaml
+notewhen	L:2025.03	SAS Integrated Regulatory Reporting Configuration Changes	ref site-config/sas-risk-cirrus-eba/resources/eba_transform.yaml
+notewhen	S:2026.11	SAS Migration Management Deployed By Default	ref scale-migration-on.yaml
+notewhen	L:2025.03	SAS Model Risk Management Configuration Changes	ref site-config/sas-risk-cirrus-mrm/resources/mrm_transform.yaml
+notewhen	L:2025.03	SAS Regulatory Capital Management Configuration Changes	ref site-config/sas-risk-cirrus-rcm/resources/rcm_transform.yaml
+notewhen	L:2025.03	SAS Risk Cirrus Core Configuration Changes	ref site-config/sas-risk-cirrus-core/resources/core_transform.yaml
+notewhen	L:2025.03	SAS Risk Factor Manager Configuration Changes	ref site-config/sas-risk-cirrus-rfm/resources/rfm_transform.yaml
+notewhen	L:2025.03	SAS Risk Modeling Configuration Changes	ref site-config/sas-risk-cirrus-rm/resources/rm_transform.yaml
+notewhen	L:2026.09	SAS Security Certificate Framework Can Generate RSA Key Pair and Certificate	manual optional: only to let sas-certframe generate the JWT and SAML signing key (requires an outage)
+notewhen	L:2025.03	SAS Stress Testing Configuration Changes	ref site-config/sas-risk-cirrus-st/resources/st_transform.yaml
+notewhen	L:2026.03	SAS/CONNECT Spawner Requires SCC for Red Hat OpenShift	platform openshift
+notewhen	L:2026.03	SSH Authentication with Git Requires New File	manual only if SSH authentication with Git is used (allowGitSSHPassword in the studio service)
+notewhen	L:2025.03	Save espserver Resources	workload sas-event-stream-processing*|sas-esp-operator
+notewhen	L:2025.03	Time-to-Live Value for Kubernetes Jobs	always
+notewhen	L:2025.03,L:2025.09,L:2026.03,S:2026.07,S:2026.08,L:2026.09,S:2026.09,S:2026.10,S:2026.11,S:2026.12	Update CAS Servers	cas && manualifref cas-auto-restart.yaml|cas-server/state-transfer CAS auto-restart or state transfer is in kustomization.yaml; skip this note with state transfer, or with auto-restart when updating with the SAS Deployment Operator or sas-orchestration
+notewhen	L:2025.03,L:2025.09	Update Configuration for SAS Servers Using Kerberos on OpenShift	platform openshift && ref kerberos/sas-servers
+notewhen	L:2025.03	Update Procedure for SAS SpeedyStore	ref sas-singlestore && method kubectl
+notewhen	L:2025.09	Updated CAS Host Launch Configuration Files	ref cas-enable-host
+notewhen	L:2025.03	Updated Configuration File	ref core_transform.yaml
+notewhen	L:2025.09	Updated Configuration Transformer File	platform aws && ref site-config/sas-singlestore/sas-singlestore-cluster-config.yaml
+notewhen	L:2025.03,L:2025.09	Updated Storage Class Transformer	ref change-viya-volume-storage-class.yaml
+notewhen	L:2026.03	Upgrade to OpenSearch 3.x	opensearch internal
+notewhen	L:2026.09,S:2026.09	Upgrade to PostgreSQL 17	pg internal
+notewhen	L:2026.03	Upgraded Source Base Image	rhel7
+notewhen	S:2026.12	Revised CAS Transformer for CPU and Memory Size	ref cas-manage-cpu-and-memory
+notewhen	S:2026.12	Revise Parameters in kustomization.yaml File	ref sas-event-stream-processing-studio-app,|sas-event-stream-processing-studio-app)
 GKI_RULES
 }
 # begin kviya functions
+# Values of the environment details, recorded while they are printed: the text is for people, the records are for the
+# other reports and for the JSON file (environmentJson). Tab-separated, in $envRecords (nothing is recorded if empty):
+#   F <group> <key> <label> <value>   a line of the text (several lines with the same key: a list of lines)
+#   L <group> <key> <text>            a line of a table, as printed
+#   O <group> <key> <name>=<value>... an item of a list, for the JSON file only
+#   V <group> <key> <value>           the value for the JSON file, when the text has more than the value
+# The keys are fixed: other tools use them. A label can be reworded, a key can't.
+function envRecord {
+    local a line=""
+    [[ -n "$envRecords" ]] || return 0
+    for a in "$@"; do a="${a//$'\t'/ }"; a="${a//$'\r'/}"; line+="${line:+$'\t'}${a//$'\n'/ }"; done
+    printf '%s\n' "$line" >> "$envRecords"
+}
+# Prints and records a value. $1: group, $2: key, $3: label (empty on continuation lines), $4: value
+function envField {
+    printf "%-25s %-s\n" "${3:+$3:}" "$4"
+    envRecord F "$1" "$2" "$3" "$4"
+}
+# reports/json/environment-details_<ns>.json from the records of a namespace ($1: namespace, $2: records). See
+# docs/environment-details.md.
+function environmentJson {
+    LC_ALL=C awk -F '\t' -v ns="$1" -v gen="$version" -v when="$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$ucMasterOut"'
+        BEGIN {
+            # Lists: words of a value, or lines
+            words["regions"] = words["zones"] = words["nodeVersions"] = words["casDiskCache"] = 1
+            lines["support"] = lines["updates"] = lines["reconcile"] = 1
+            ng = split("kubernetes viya", gn, " ")
+            keys["kubernetes"] = "cloudPlatform regions zones apiVersion openshiftVersion nodeVersions clientVersion"
+            keys["viya"] = "namespace created deploymentMethod operatorMode version support updates reconcile order siteNumber licenseExpires casMode casDiskCache sasWork platformDatabase databases tlsMode certificateGenerator ingressController ingressHost ingressCertificate storageClasses"
+            objs["sasWork"] = objs["databases"] = objs["storageClasses"] = 1
+        }
+        function trim(v) { sub(/^[ \t]+/, "", v); sub(/[ \t]+$/, "", v); return v }
+        # "WARNING: ..." after a value (several ConfigMaps or Secrets exist) goes to the warnings
+        $1 == "F" || $1 == "V" {
+            v = $NF; if ($1 == "F" && match(v, / \(?WARNING: /)) {
+                w = substr(v, RSTART + 1); v = substr(v, 1, RSTART - 1); if (w ~ /^\(/) { sub(/^\(/, "", w); sub(/\)$/, "", w) }
+                sub(/^WARNING: /, "", w); wn[++nw] = $3 ": " w }
+            if ($3 in objs) next   # its items are the O records
+            if ($1 == "V") cnt[$2, $3] = 0
+            val[$2, $3, ++cnt[$2, $3]] = trim(v)
+        }
+        $1 == "O" { o = ""; for (i = 4; i <= NF; i++) { e = index($i, "="); o = o (i > 4 ? ", " : "") jstr(substr($i, 1, e - 1)) ": " jstr(trim(substr($i, e + 1))) }
+            val[$2, $3, ++cnt[$2, $3]] = "{" o "}" }
+        END {
+            printf "{\n  \"schema\": 1,\n  \"generator\": %s,\n  \"generated\": %s,\n  \"namespace\": %s,\n", jstr(gen), jstr(when), jstr(ns)
+            for (g = 1; g <= ng; g++) {
+                printf "  \"%s\": {", gn[g]; nk = split(keys[gn[g]], k, " ")
+                for (i = 1; i <= nk; i++) {
+                    c = cnt[gn[g], k[i]] + 0; printf "%s\n    \"%s\": ", (i > 1 ? "," : ""), k[i]
+                    if (k[i] in objs) { printf "["; for (j = 1; j <= c; j++) printf "%s\n      %s", (j > 1 ? "," : ""), val[gn[g], k[i], j]; printf "%s]", (c ? "\n    " : "") }
+                    else if (k[i] in words) { printf "["; n = split(val[gn[g], k[i], 1], x, " "); for (j = 1; j <= n; j++) printf "%s%s", (j > 1 ? ", " : ""), jstr(x[j]); printf "]" }
+                    else if (k[i] in lines) { printf "["; for (j = 1; j <= c; j++) { v = val[gn[g], k[i], j]; printf "%s%s", (j > 1 ? ", " : ""), jstr(v) } printf "]" }
+                    else printf "%s", jstr(val[gn[g], k[i], 1])
+                }
+                printf "\n  },\n"
+            }
+            printf "  \"warnings\": ["; for (i = 1; i <= nw; i++) printf "%s%s", (i > 1 ? ", " : ""), jstr(wn[i]); printf "]\n}\n"
+        }' "$2"
+}
+# $1: namespace, $2: file for the records (optional, see envRecord)
 function environmentDetails {
+    # Values that are only set in some cases: they must not keep the ones of the previous namespace
+    local envRecords="$2" envDatabases=() group deploymentMethod='' operatorMode='' ingressController='' batchWork='' computeWork='' connectWork='' \
+        batchWorkVolumeMount='' computeWorkVolumeMount='' connectWorkVolumeMount='' scProvisioner=() scParameters=()
+    if [[ -n "$envRecords" ]]; then : > "$envRecords"; fi
     # Set namespace when executing through get-k8s-info
     if [[ ! -z $1 ]]; then
         ARGNAMESPACE=$1
@@ -4486,14 +5578,16 @@ function environmentDetails {
             postgres|postgresql) dsType='PostgreSQL' ;;
             '') dsType='Unknown type' ;;
         esac
+        dsWhere='external'
         if [[ ${dsLocation,,} == 'external' ]]; then
             dsLocation="External ($dsHost:$dsPort)"
         elif [[ -z $dsLocation && $dsHost == sas-crunchy-* ]]; then
-            dsLocation='Internal Crunchy Data'
+            dsLocation='Internal Crunchy Data'; dsWhere='internal'
             if [[ $hasCrunchyDataCRD == v[0-9]* ]]; then dsLocation="$dsLocation ($hasCrunchyDataCRD)"; fi
         elif [[ -z $dsLocation ]]; then
             dsLocation="External ($dsHost:$dsPort)"
         else
+            dsWhere="${dsLocation,,}"
             dsLocation="$dsLocation ($dsHost:$dsPort)"
         fi
         case $dsName in
@@ -4503,6 +5597,7 @@ function environmentDetails {
             *) dsRole="4|Database ($dsName):" ;;
         esac
         viyaDataServers+=("$dsRole|$dsType - $dsLocation")
+        envDatabases+=("$dsRole|$dsName|$dsType|$dsWhere|$dsHost|$dsPort")
     done < <($KUBECTLCMD -n $ARGNAMESPACE get dataservers -o jsonpath='{range .items[*]}{.metadata.name}{"|"}{.metadata.annotations.sas\.com/database-server-type}{"|"}{.metadata.annotations.sas\.com/database-server-location}{"|"}{.spec.registrations[0].host}{"|"}{.spec.registrations[0].port}{"\n"}{end}' 2> /dev/null)
     if [[ ${#viyaDataServers[@]} -gt 0 ]]; then
         readarray -t viyaDataServers < <(printf '%s\n' "${viyaDataServers[@]}" | sort -t '|' -k1,1 -k2,2)
@@ -4642,51 +5737,70 @@ function environmentDetails {
         fi
     done
     # Print Report
+    group='kubernetes'
     echo -e "\nKubernetes Cluster"
     echo -e "------------------"
-    printf "%-25s %-s\n" 'Cloud Platform:' "$platform"
-    printf "%-25s %-s\n" 'Region(s):' "$platformRegions"
-    printf "%-25s %-s\n" 'Zone(s):' "$platformZones"
+    envField $group cloudPlatform 'Cloud Platform' "$platform"
+    envField $group regions 'Region(s)' "$platformRegions"
+    envField $group zones 'Zone(s)' "$platformZones"
     if [[ -z $ocpVersion ]]; then
-        printf "%-25s %-s\n" 'Kubernetes API:' "$apiVersion"
+        envField $group apiVersion 'Kubernetes API' "$apiVersion"
     else
-        printf "%-25s %-s\n" 'Kubernetes API:' "$apiVersion (OpenShift $ocpVersion)"
+        envField $group apiVersion 'Kubernetes API' "$apiVersion (OpenShift $ocpVersion)"
+        envRecord V $group apiVersion "$apiVersion"
+        envRecord V $group openshiftVersion "$ocpVersion"
     fi
-    printf "%-25s %-s\n" 'Kubernetes Servers:' "$serverVersion"
-    printf "%-25s %-s\n" 'Kubernetes Client:' "$clientVersion"
+    envField $group nodeVersions 'Kubernetes Servers' "$serverVersion"
+    envField $group clientVersion 'Kubernetes Client' "$clientVersion"
+    group='viya'
     echo -e "\nViya Environment"
     echo -e "----------------"
-    printf "%-25s %-s\n" 'Namespace:' "$ARGNAMESPACE"
-    printf "%-25s %-s\n" 'Created:' "$namespaceCreateDt"
-    printf "%-25s %-s\n" 'Deployment Method:' "$deploymentMethod"
+    envField $group namespace 'Namespace' "$ARGNAMESPACE"
+    envField $group created 'Created' "$namespaceCreateDt"
+    envField $group deploymentMethod 'Deployment Method' "$deploymentMethod"
     if [[ $deploymentMethod =~ 'SAS Deployment Operator' ]]; then
-        printf "%-25s %-s\n" 'Operator Mode:' "$operatorMode"
+        envField $group operatorMode 'Operator Mode' "$operatorMode"
     fi
-    printf "%-25s %-s\n" 'Version:' "$viyaVersion"
-    while IFS=$'\t' read -r label text; do
-        [[ -n "$text" ]] && printf "%-25s %-s\n" "${label:+$label:}" "$text"
+    envField $group version 'Version' "$viyaVersion"
+    while IFS= read -r text; do
+        label="${text%%$'\t'*}"; text="${text#*$'\t'}"
+        if [[ -n "$label" ]]; then supportKey="${label,,}"; fi
+        [[ -n "$text" ]] && envField $group "$supportKey" "$label" "$text"
     done <<< "$viyaSupport"
-    printf "%-25s %-s\n" 'Order:' "$viyaOrder"
-    printf "%-25s %-s\n" 'Site Number:' "$viyaSiteNum"
-    printf "%-25s %-s\n" 'License Expires:' "$viyaExpiration"
-    printf "%-25s %-s\n" 'CAS Mode:' "$casMode"
-    printf "%-25s %-s\n" 'CAS Disk Cache:' "$casCacheVolumeTypes"
-    printf "%-25s %-s\n" 'SAS Work:' "sas-batch: $batchWorkVolumeType   sas-compute: $computeWorkVolumeType   sas-connect: $connectWorkVolumeType"
+    envField $group order 'Order' "$viyaOrder"
+    envField $group siteNumber 'Site Number' "$viyaSiteNum"
+    envField $group licenseExpires 'License Expires' "$viyaExpiration"
+    envField $group casMode 'CAS Mode' "$casMode"
+    envField $group casDiskCache 'CAS Disk Cache' "$casCacheVolumeTypes"
+    envField $group sasWork 'SAS Work' "sas-batch: $batchWorkVolumeType   sas-compute: $computeWorkVolumeType   sas-connect: $connectWorkVolumeType"
+    envRecord O $group sasWork "server=sas-batch" "volumeType=$batchWorkVolumeType"
+    envRecord O $group sasWork "server=sas-compute" "volumeType=$computeWorkVolumeType"
+    envRecord O $group sasWork "server=sas-connect" "volumeType=$connectWorkVolumeType"
     for dataServer in "${viyaDataServers[@]}"; do
-        dataServer="${dataServer#*|}"
-        printf "%-25s %-s\n" "${dataServer%%|*}" "${dataServer#*|}"
+        case $dataServer in 1*) dsKey='platformDatabase' ;; 2*) dsKey='cdsDatabase' ;; 3*) dsKey='systemDatabase' ;; *) dsKey='database' ;; esac
+        dataServer="${dataServer#*|}"; label="${dataServer%%|*}"
+        envField $group $dsKey "${label%:}" "${dataServer#*|}"
     done
-    printf "%-25s %-s\n" 'TLS Mode:' "$tlsMode"
-    printf "%-25s %-s\n" 'Certificate Generator:' "$viyaCertGenerator"
-    printf "%-25s %-s\n" 'Ingress Controller:' "$ingressController"
-    printf "%-25s %-s\n" 'Ingress Host:' "$viyaIngress"
-    printf "%-25s %-s\n" 'Ingress Certificate:' "$ingressCertificate"
-    echo -e "Storage Classes in Use:"
-    printf "\n  %-${scVarLen[0]}s %-${scVarLen[1]}s %-s\n" 'NAME' 'PROVISIONER' 'PARAMETERS'
-    printf "  %-${scVarLen[0]}s %-${scVarLen[1]}s %-s\n" '----' '-----------' '----------'
+    if [[ ${#envDatabases[@]} -gt 0 ]]; then
+        while IFS='|' read -r dsOrder _ dsName dsType dsWhere dsHost dsPort; do
+            case $dsOrder in 1) dsRole='platform' ;; 2) dsRole='cds' ;; 3) dsRole='system' ;; *) dsRole='other' ;; esac
+            envRecord O $group databases "name=$dsName" "role=$dsRole" "type=$dsType" "location=$dsWhere" "host=$dsHost" "port=$dsPort"
+        done < <(printf '%s\n' "${envDatabases[@]}" | sort -t '|' -k1,1 -k2,2)
+    fi
+    envField $group tlsMode 'TLS Mode' "$tlsMode"
+    envField $group certificateGenerator 'Certificate Generator' "$viyaCertGenerator"
+    envField $group ingressController 'Ingress Controller' "$ingressController"
+    envField $group ingressHost 'Ingress Host' "$viyaIngress"
+    envField $group ingressCertificate 'Ingress Certificate' "$ingressCertificate"
+    echo -e "Storage Classes in Use:\n"
+    scLines=()
+    printf -v scLines[0] "  %-${scVarLen[0]}s %-${scVarLen[1]}s %-s" 'NAME' 'PROVISIONER' 'PARAMETERS'
+    printf -v scLines[1] "  %-${scVarLen[0]}s %-${scVarLen[1]}s %-s" '----' '-----------' '----------'
     for scIndex in ${!scNames[@]}; do
-        printf "  %-${scVarLen[0]}s %-${scVarLen[1]}s %-s\n" "${scNames[$scIndex]}" "${scProvisioner[$scIndex]}" "${scParameters[$scIndex]}"
+        printf -v scLines[scIndex+2] "  %-${scVarLen[0]}s %-${scVarLen[1]}s %-s" "${scNames[$scIndex]}" "${scProvisioner[$scIndex]}" "${scParameters[$scIndex]}"
+        envRecord O $group storageClasses "name=${scNames[$scIndex]}" "provisioner=${scProvisioner[$scIndex]}" "parameters=${scParameters[$scIndex]}"
     done
+    for scLine in "${scLines[@]}"; do printf '%s\n' "$scLine"; envRecord L $group storageClasses "$scLine"; done
 }
 function nodeMon {
     ## Node Monitoring
@@ -5936,8 +7050,12 @@ function generateKviyaReport() {
     cp $TEMPDIR/kubernetes/clusterwide/top/nodes.txt $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/nodesTop.out 2>> $logfile
     cp $TEMPDIR/kubernetes/$namespace/top/pods.txt $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/podsTop.out 2>> $logfile
     if [[ " ${viyans[@]} " =~ " $namespace " ]]; then
-        # Capture environment details
-        environmentDetails $namespace > $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/environmentDetails.out
+        # Capture environment details (dozens of kubectl commands, one after the other)
+        echo "  - Generating the environment details report of the '$namespace' namespace" | tee -a $logfile
+        mkdir -p "$TEMPDIR/.get-k8s-info/environment" "$TEMPDIR/reports/json"
+        environmentDetails $namespace "$TEMPDIR/.get-k8s-info/environment/$namespace.tsv" > $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/environmentDetails.out
+        environmentJson "$namespace" "$TEMPDIR/.get-k8s-info/environment/$namespace.tsv" > "$TEMPDIR/reports/json/environment-details_$namespace.json" 2>> "$logfile"
+        ucUtf8 "$TEMPDIR/reports/json/environment-details_$namespace.json"
         if [[ ! -f $TEMPDIR/.get-k8s-info/sendToCase.out ]]; then
             cp $TEMPDIR/kubernetes/$namespace/.kviya/$saveTime/environmentDetails.out $TEMPDIR/.get-k8s-info/sendToCase.out
         else
@@ -6026,19 +7144,24 @@ function waitForTasks {
             done
         else
             completedTasks=$(cat $TEMPDIR/.get-k8s-info/taskmanager/completed)
-            tput cup $[ $(tput lines) - $WORKERS - 5 ] 0
-            showProgress
-            tput ed
-            if [[ $completedTasks -lt $totalTasks ]]; then
-                echo -e "\n\nERROR: The taskmanager process stopped unexpectedly with only $completedTasks out of $totalTasks tasks completed. Some information may be missing from the output." | tee -a $logfile
-                rm -f $TEMPDIR/.get-k8s-info/taskmanager/pid
-            fi
             break
         fi
         if [[ $loadingIndex -eq 3 ]]; then loadingIndex=0; else loadingIndex=$[ $loadingIndex + 1 ]; fi
         sleep 0.1s
     done
-    echo;
+    # The cursor can be in any row of the workers table: draw it again from the progress line, with all the workers finished
+    tput cup $[ $(tput lines) - $WORKERS - 5 ] 0
+    showProgress
+    tput ed
+    if [[ $completedTasks -lt $totalTasks ]]; then
+        echo -e "\n\nERROR: The taskmanager process stopped unexpectedly with only $completedTasks out of $totalTasks tasks completed. Some information may be missing from the output." | tee -a $logfile
+        rm -f $TEMPDIR/.get-k8s-info/taskmanager/pid
+        echo
+    else
+        printf "\n\n$rows" Worker Task Time Command
+        printf "%.$(tput cols)s\n" "$seperator"
+        for worker in $(seq 1 $WORKERS); do printf "$rows" "$worker" ' ' ' ' 'Finished'; done
+    fi
     # Remove sensitive data from get-k8s-info files
     removeSensitiveData $TEMPDIR/.get-k8s-info/kubectl_errors.log > /dev/null
     removeSensitiveData $TEMPDIR/.get-k8s-info/taskmanager/tasks > /dev/null
@@ -6133,18 +7256,97 @@ function collectDeploymentAssets {
             END { for (r = 1; r <= n; r++) printf "%-" w[1] "s  %-" w[2] "s  %-" w[3] "s  %" w[4] "s  %s\n", col[r, 1], col[r, 2], col[r, 3], col[r, 4], col[r, 5] }'
     } > $TEMPDIR/reports/deployment-assets-listing.txt
 }
+# --- Temporary folder and its disk ---
+# The collected data (pod logs can be large) stays uncompressed in the temporary folder until the output file is created
+tempMinKB=20480        # the disk is considered full below this
+tempWarnKB=1048576     # warning at the start below this
+# Free space (KB) of the disk of a folder, empty when unknown
+function freeSpace {
+    $timeoutCmd 10 df -Pk "$1" 2> /dev/null | awk 'NR > 1 && sub(/ +([0-9]+%|-) .*$/, "") { print $NF; exit }'
+}
+function sizeText {
+    awk -v k="$1" 'BEGIN { if (k >= 1048576) printf "%.1f GB", k / 1048576; else printf "%d MB", k / 1024 }'
+}
+# Sets TEMPDIR: in $TMPDIR when it is set, else in /tmp or in the output path (never inside $deploy), the one with more
+# free space. The others are used when it can't be created there.
+function createTempDir {
+    local dirs=(/tmp "$OUTPATH") dir tmpFree outFree
+    tmpFree=$(freeSpace /tmp); outFree=$(freeSpace "$OUTPATH")
+    echo "DEBUG: Free space (KB): /tmp ${tmpFree:-unknown}, output path ${outFree:-unknown}" >> "$logfile"
+    if [[ ${outFree:-0} -gt ${tmpFree:-0} ]]; then dirs=("$OUTPATH" /tmp); fi
+    TEMPDIR=''
+    for dir in ${TMPDIR:+"$TMPDIR"} "${dirs[@]}"; do
+        TEMPDIR=$(mktemp -d --tmpdir="$dir" .get-k8s-info.tmp.XXXXXXXXXX 2> /dev/null)
+        if [[ -n "$TEMPDIR" ]]; then break; fi
+    done
+    [[ -n "$TEMPDIR" ]]
+}
+# Temporary folders of runs that were killed: listed, never deleted. They go to the log at the start, and to the screen
+# when the script finishes (showOldTempDirs): the progress screen would hide them
+oldTempDirs=(); oldTempSizes=()
+function findOldTempDirs {
+    local dir old pid i
+    while IFS= read -r dir; do
+        if [[ "$dir" == "$TEMPDIR" ]]; then continue; fi
+        # In use by another run (or just created by it)
+        pid=$(cat "$dir/.get-k8s-info/pid" 2> /dev/null)
+        if [[ -n "$pid" ]]; then if kill -0 "$pid" 2> /dev/null; then continue; fi
+        elif [[ -z "$(find "$dir" -maxdepth 0 -mmin +10 2> /dev/null)" ]]; then continue; fi
+        old=$($timeoutCmd 10 du -sk "$dir" 2> /dev/null | awk '{ print $1 }')
+        oldTempDirs+=("$dir"); oldTempSizes+=("$( [[ -n "$old" ]] && sizeText "$old" || echo 'size unknown')")
+    done < <(for dir in "${TMPDIR:-/tmp}" /tmp "$OUTPATH"; do realpath "$dir" 2> /dev/null; done | sort -u | while IFS= read -r dir; do
+        find "$dir" -maxdepth 1 -type d -user "$(id -u)" -name '.get-k8s-info.tmp.*' 2> /dev/null; done | sort -u)
+    for i in "${!oldTempDirs[@]}"; do echo "INFO: Temporary folder left by an earlier run: ${oldTempDirs[i]} (${oldTempSizes[i]})" >> "$logfile"; done
+}
+function showOldTempDirs {
+    local i list=''
+    for i in "${!oldTempDirs[@]}"; do if [[ -d "${oldTempDirs[i]}" ]]; then list+="  ${oldTempDirs[i]} (${oldTempSizes[i]})"$'\n'; fi; done
+    if [[ -n "$list" ]]; then
+        printf '\nINFO: Temporary folders left by earlier runs. They can have sensitive data: delete them if no other get-k8s-info is running.\n%s' "$list"
+    fi
+}
+# Background job: signals the script ($1: its pid) when the disk of the temporary folder is full
+function diskWatcher {
+    local free
+    while kill -0 "$1" 2> /dev/null; do
+        free=$(freeSpace "$TEMPDIR")
+        if [[ -n "$free" && $free -lt $tempMinKB ]]; then kill -USR1 "$1"; return; fi
+        sleep 1
+    done
+}
+# The files written from now on would be missing or cut short: no output file is better than an incomplete one
+function diskFull {
+    trap '' USR1
+    local free; free=$(freeSpace "$TEMPDIR")
+    killDescendants $$ > /dev/null 2>&1
+    rm -f "$outputFile"
+    {
+        echo -e "\n\nERROR: The disk of the temporary folder (${TEMPDIR%/*}) is full$( [[ -n "$free" ]] && echo ": $(sizeText "$free") free")."
+        echo "The script was stopped because the collected files would be missing or cut short. The output file wasn't created."
+        if [[ $isGkiContainer == 'true' ]]; then echo "Free some space, or use an output path in a disk with more space ('--out' option)."
+        else
+            echo "Free some space, or run the script again with a temporary folder in a disk with more space, outside of \$deploy:"
+            echo -e "\n  TMPDIR=/path/to/folder $0 ..."
+        fi
+    } | tee -a "$logfile"
+    showOldTempDirs
+    cleanUp 1
+}
 tput civis
 tput rmam
-# Use the system temporary directory ($TMPDIR or /tmp). Fall back to the output path if that fails.
-TEMPDIR=$(mktemp -d --tmpdir="${TMPDIR:-/tmp}" .get-k8s-info.tmp.XXXXXXXXXX 2> /dev/null)
-if [[ -z $TEMPDIR ]]; then
-    TEMPDIR=$(mktemp -d --tmpdir="$OUTPATH" .get-k8s-info.tmp.XXXXXXXXXX 2> /dev/null)
-fi
-if [[ -z $TEMPDIR ]]; then
+if ! createTempDir; then
     echo "ERROR: Unable to create a temporary directory in '${TMPDIR:-/tmp}' or '$displayOutPath'." | tee -a $logfile
     cleanUp 1
 fi
-echo "TEMPDIR: $TEMPDIR" >> $logfile
+tempFree=$(freeSpace "$TEMPDIR")
+echo "TEMPDIR: $TEMPDIR (free space: $( [[ -n "$tempFree" ]] && sizeText "$tempFree" || echo unknown))" >> $logfile
+if [[ -n "$tempFree" && $tempFree -lt $tempWarnKB ]]; then
+    echo "WARNING: The temporary folder (${TEMPDIR%/*}) has only $(sizeText "$tempFree") free, which may not be enough for the pod logs. The TMPDIR variable sets another folder." | tee -a $logfile
+fi
+findOldTempDirs
+trap diskFull USR1
+diskWatcher $$ &
+diskWatcherPid=$!
 mkdir -p $TEMPDIR/.get-k8s-info/workers $TEMPDIR/.get-k8s-info/taskmanager $TEMPDIR/reports $TEMPDIR/versions
 echo $BASHPID > $TEMPDIR/.get-k8s-info/pid
 
@@ -6382,6 +7584,13 @@ nodesTimeReport
 # Wait for pending tasks
 waitForTasks
 
+# Generate kviya reports. First: the upgrade checks and the master report use the environment details
+for namespace in ${namespaces[@]}; do
+    if [[ ! -d $TEMPDIR/kubernetes/$namespace/.kviya ]]; then
+        generateKviyaReport $namespace
+    fi
+done
+
 # The cluster information collected by the tasks is compared with the deployment assets (section 7)
 # Deployment assets (see collectDeploymentAssets)
 if [[ -n "$assetsPid" ]]; then
@@ -6399,12 +7608,9 @@ rm -rf "$TEMPDIR/.get-k8s-info/usercontent"
 # Node Device Throughput Reports
 deviceThroughputReports 2>> $logfile
 
-# Generate kviya reports
-for namespace in ${namespaces[@]}; do
-    if [[ ! -d $TEMPDIR/kubernetes/$namespace/.kviya ]]; then
-        generateKviyaReport $namespace
-    fi
-done
+# One view of the reports of the bundle (Markdown for people, JSON for tools)
+masterReport
+rm -rf "$TEMPDIR/.get-k8s-info/environment" "$TEMPDIR/.get-k8s-info/records"
 if [[ -f $TEMPDIR/.get-k8s-info/sendToCase.out ]]; then
     echo -e "\n\nIf you have not already done so, please provide the following information to SAS Technical Support when opening or updating the Case:\n" | tee -a $logfile
     cat $TEMPDIR/.get-k8s-info/sendToCase.out | tee -a $logfile
@@ -6414,8 +7620,15 @@ fi
 rm -rf "$TEMPDIR/.kviya" "$TEMPDIR/.get-k8s-info/usercontent" "$TEMPDIR/.get-k8s-info/redacted"
 
 cp $logfile $TEMPDIR/.get-k8s-info/get-k8s-info.log
+# Everything is collected: the output file can use the rest of the disk
+kill "$diskWatcherPid" 2> /dev/null; wait "$diskWatcherPid" 2> /dev/null; diskWatcherPid=''
+trap '' USR1
+tempFree=$(freeSpace "$TEMPDIR")
+if [[ -n "$tempFree" && $tempFree -lt $tempMinKB ]]; then diskFull; fi
 tar -czf "$outputFile" --directory="$TEMPDIR" .
 if [ $? -eq 0 ]; then
+    outputFileDone='true'
+    showOldTempDirs
     if [ $SASTSDRIVE == 'true' ]; then
         tput cnorm
         echo -e "\nDone! File '$displayOutPath/$outputFileName' was successfully created."
@@ -6438,6 +7651,10 @@ if [ $? -eq 0 ]; then
         cleanUp 0
     fi
 else
-    echo -e "\nERROR: Failed to save output file '$displayOutPath/$outputFileName'."
+    outFree=$(freeSpace "$OUTPATH")
+    echo -e "\nERROR: Failed to save output file '$displayOutPath/$outputFileName'$( [[ -n "$outFree" ]] && echo " (free space in its disk: $(sizeText "$outFree"))")."
+    # An incomplete file must not be sent
+    rm -f "$outputFile"
+    showOldTempDirs
     cleanUp 1
 fi
